@@ -1,0 +1,167 @@
+/***********************************************************
+ *                                                         *
+ * FlexCloud export — writes SLAM trajectory + GNSS        *
+ * reference files in the format expected by FlexCloud     *
+ * (github.com/TUMFTM/FlexCloud) for offline georeferencing*
+ *                                                         *
+ ***********************************************************/
+
+#include "c_lio/odom/odom.h"
+
+#include <filesystem>
+#include <fstream>
+#include <cstdio>
+#include <cmath>
+#include <algorithm>
+
+namespace
+{
+  // GPS horizontal accuracy of 0 would be treated by FlexCloud as a perfect
+  // (zero-uncertainty) fix; clamp to a small positive floor instead.
+  constexpr float kMinStdDev = 0.01f;
+  // No separate vertical-accuracy field exists anywhere in this codebase —
+  // approximate vertical stddev as a multiple of the horizontal one. This is
+  // a documented approximation, not a measured value.
+  constexpr float kVerticalStdDevFactor = 1.5f;
+} // namespace
+
+bool c_lio::OdomNode::exportFlexCloudFiles(
+    const std::string &out_dir,
+    const std::vector<c_lio::AppearanceEntry> &entries,
+    const std::vector<geometry_msgs::msg::Pose> &poses)
+{
+  if (entries.empty() || poses.empty())
+    return false;
+
+  std::error_code ec;
+  std::filesystem::create_directories(out_dir, ec);
+  if (ec)
+  {
+    RCLCPP_ERROR(this->get_logger(), "[FlexCloud export] failed to create dir '%s': %s",
+                 out_dir.c_str(), ec.message().c_str());
+    return false;
+  }
+
+  const size_t n = std::min(entries.size(), poses.size());
+
+  const std::string poses_path = out_dir + "/poses_GLIM.txt";
+  const std::string gnss_path = out_dir + "/gnss_reference.txt";
+  const std::string readme_path = out_dir + "/README_export.txt";
+
+  std::ofstream poses_ofs(poses_path, std::ios::trunc);
+  std::ofstream gnss_ofs(gnss_path, std::ios::trunc);
+  if (!poses_ofs.is_open() || !gnss_ofs.is_open())
+  {
+    RCLCPP_ERROR(this->get_logger(), "[FlexCloud export] failed to open output files in '%s'",
+                 out_dir.c_str());
+    return false;
+  }
+
+  size_t gnss_count = 0;
+  size_t gnss_nan_skipped = 0;
+  double origin_lat = 0.0, origin_lon = 0.0, origin_alt = 0.0;
+  bool origin_found = false;
+  double t_first = 0.0, t_last = 0.0;
+
+  for (size_t i = 0; i < n; ++i)
+  {
+    const auto &entry = entries[i];
+    const auto &pose = poses[i];
+
+    if (i == 0)
+      t_first = entry.timestamp_sec;
+    t_last = entry.timestamp_sec;
+
+    // poses_GLIM.txt: stamp x y z qx qy qz qw (FlexCloud wants scalar-last
+    // quaternions; kfdb/ROS store scalar-first, so reorder here).
+    char pose_line[256];
+    std::snprintf(pose_line, sizeof(pose_line),
+                  "%.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f\n",
+                  entry.timestamp_sec,
+                  pose.position.x, pose.position.y, pose.position.z,
+                  pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
+    poses_ofs << pose_line;
+
+    if (!entry.gps_valid)
+      continue;
+
+    // Some drivers/bags emit a NavSatFix with a valid fix status but NaN
+    // lat/lon (e.g. during warmup, or a momentary glitch) — gps_valid alone
+    // doesn't guard against this, so check explicitly. A NaN origin/point
+    // would otherwise poison the whole export (bad --origin, bad row).
+    if (!std::isfinite(entry.gps_latitude) || !std::isfinite(entry.gps_longitude) ||
+        !std::isfinite(entry.gps_altitude))
+    {
+      ++gnss_nan_skipped;
+      continue;
+    }
+
+    if (!origin_found)
+    {
+      origin_lat = entry.gps_latitude;
+      origin_lon = entry.gps_longitude;
+      origin_alt = entry.gps_altitude;
+      origin_found = true;
+    }
+
+    const float stddev_h = std::max(entry.gps_horizontal_accuracy, kMinStdDev);
+    const float stddev_v = stddev_h * kVerticalStdDevFactor;
+
+    // gnss_reference.txt: stamp lat lon alt x_stddev y_stddev z_stddev
+    // (--origin must be passed to FlexCloud so lat/lon/alt get projected to
+    // local ENU via GeographicLib; x_stddev/y_stddev both use the horizontal
+    // accuracy since NavSatFix only reports one horizontal figure).
+    char gnss_line[256];
+    std::snprintf(gnss_line, sizeof(gnss_line),
+                  "%.9f %.9f %.9f %.9f %.4f %.4f %.4f\n",
+                  entry.timestamp_sec,
+                  entry.gps_latitude, entry.gps_longitude, entry.gps_altitude,
+                  stddev_h, stddev_h, stddev_v);
+    gnss_ofs << gnss_line;
+    ++gnss_count;
+  }
+
+  poses_ofs.close();
+  gnss_ofs.close();
+
+  if (gnss_count == 0)
+  {
+    RCLCPP_WARN(this->get_logger(),
+                "[FlexCloud export] no valid GPS fixes among %zu keyframes — "
+                "wrote poses_GLIM.txt only, georeferencing is not possible "
+                "without GNSS reference data",
+                n);
+  }
+
+  std::ofstream readme_ofs(readme_path, std::ios::trunc);
+  if (readme_ofs.is_open())
+  {
+    readme_ofs << "FlexCloud export summary (auto-generated by C_LIO)\n";
+    readme_ofs << "----------------------------------------------------\n";
+    readme_ofs << "keyframes exported (poses_GLIM.txt): " << n << "\n";
+    readme_ofs << "keyframes with valid GPS (gnss_reference.txt): " << gnss_count << "\n";
+    if (gnss_nan_skipped > 0)
+      readme_ofs << "keyframes skipped (gps_valid=true but NaN lat/lon/alt): " << gnss_nan_skipped << "\n";
+    readme_ofs << "trajectory time span (s): " << (t_last - t_first) << "\n";
+    if (origin_found)
+    {
+      char origin_line[128];
+      std::snprintf(origin_line, sizeof(origin_line), "%.9f %.9f %.4f",
+                    origin_lat, origin_lon, origin_alt);
+      readme_ofs << "first valid GPS fix (use as --origin LAT LON ALT): " << origin_line << "\n";
+    }
+    else
+    {
+      readme_ofs << "no valid GPS fix found — georeferencing not possible with this run\n";
+    }
+    readme_ofs << "\nRun (example):\n";
+    readme_ofs << "  flexcloud-keyframe-interpolation gnss_reference.txt poses_GLIM.txt out/\n";
+    readme_ofs << "  flexcloud-georeferencing out/positions_interpolated.txt out/poses_keyframes.txt \\\n";
+    readme_ofs << "      --pcd <map>_corrected.pcd --evaluation --origin " << origin_lat << " " << origin_lon << " " << origin_alt << "\n";
+  }
+
+  RCLCPP_INFO(this->get_logger(),
+              "[FlexCloud export] wrote %zu poses (%zu with GPS, %zu skipped NaN) to '%s'",
+              n, gnss_count, gnss_nan_skipped, out_dir.c_str());
+  return true;
+}

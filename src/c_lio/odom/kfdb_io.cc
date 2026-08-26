@@ -61,9 +61,9 @@ namespace c_lio::kfdb
     if (!ofs.is_open())
       return false;
 
-    // Header (v4: v3 fields + per-entry gps_horizontal_accuracy + gps_status)
+    // Header (v5: v4 fields + per-entry timestamp_sec)
     uint32_t magic = 0x4B464442; // "KFDB"
-    uint32_t version = 4;
+    uint32_t version = 5;
     uint32_t sc_nr = c_lio::sc::SC_NR;
     uint32_t sc_ns = c_lio::sc::SC_NS;
     uint32_t num_entries = static_cast<uint32_t>(entries.size());
@@ -100,6 +100,9 @@ namespace c_lio::kfdb
       // v4: GPS horizontal accuracy + status
       ofs.write(reinterpret_cast<const char *>(&entry.gps_horizontal_accuracy), sizeof(float));
       ofs.write(reinterpret_cast<const char *>(&entry.gps_status), sizeof(int8_t));
+
+      // v5: keyframe timestamp (seconds)
+      ofs.write(reinterpret_cast<const char *>(&entry.timestamp_sec), sizeof(double));
     }
 
     ofs.close();
@@ -153,7 +156,7 @@ namespace c_lio::kfdb
       return false;
 
     uint32_t magic = 0x4B464442;
-    uint32_t version = 4;
+    uint32_t version = 5;
     uint32_t sc_nr = c_lio::sc::SC_NR;
     uint32_t sc_ns = c_lio::sc::SC_NS;
 
@@ -197,6 +200,9 @@ namespace c_lio::kfdb
       // v4: GPS horizontal accuracy + status
       ofs.write(reinterpret_cast<const char *>(&entry.gps_horizontal_accuracy), sizeof(float));
       ofs.write(reinterpret_cast<const char *>(&entry.gps_status), sizeof(int8_t));
+
+      // v5: keyframe timestamp (seconds)
+      ofs.write(reinterpret_cast<const char *>(&entry.timestamp_sec), sizeof(double));
     }
 
     ofs.close();
@@ -237,7 +243,7 @@ namespace c_lio::kfdb
       return false;
 
     ifs.read(reinterpret_cast<char *>(&version), sizeof(version));
-    if (version != 1 && version != 2 && version != 3 && version != 4)
+    if (version != 1 && version != 2 && version != 3 && version != 4 && version != 5)
       return false;
 
     ifs.read(reinterpret_cast<char *>(&sc_nr), sizeof(sc_nr));
@@ -306,6 +312,16 @@ namespace c_lio::kfdb
       {
         entry.gps_horizontal_accuracy = 0.f;
         entry.gps_status = entry.gps_valid ? static_cast<int8_t>(0) : static_cast<int8_t>(-1);
+      }
+
+      // v5: keyframe timestamp (seconds)
+      if (version >= 5)
+      {
+        ifs.read(reinterpret_cast<char *>(&entry.timestamp_sec), sizeof(double));
+      }
+      else
+      {
+        entry.timestamp_sec = 0.0;
       }
 
       database.push_back(std::move(entry));

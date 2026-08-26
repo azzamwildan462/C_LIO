@@ -669,6 +669,7 @@ void c_lio::OdomNode::computeAndStoreKeyframeSC()
   entry.descriptor = this->appearance_.computeDescriptor(sc_scan);
   entry.position = this->lidarPose.p;
   entry.orientation = this->lidarPose.q;
+  entry.timestamp_sec = this->scan_header_stamp.seconds();
 
   // Attach GPS data to keyframe entry
   GPSMeasurement gps_at_kf;
@@ -768,6 +769,14 @@ bool c_lio::OdomNode::saveCorrectedKeyframeDatabase()
                                 ? this->map_path_.substr(0, dot) + "_corrected.kfdb"
                                 : this->map_path_ + "_corrected.kfdb";
     RCLCPP_INFO(this->get_logger(), "KFDB corrected: saved to %s", kfdb_path.c_str());
+
+    // Export FlexCloud-compatible trajectory + GNSS reference files
+    // alongside the corrected kfdb/pcd — same trigger (autosave timer,
+    // service, atexit/shutdown), same data, no extra plumbing needed.
+    std::filesystem::path map_fs_path(this->map_path_);
+    std::string flexcloud_dir = map_fs_path.parent_path().string() + "/flexcloud";
+    if (!this->exportFlexCloudFiles(flexcloud_dir, entries_snap, corrected_poses))
+      RCLCPP_WARN(this->get_logger(), "[FlexCloud export] failed for '%s'", flexcloud_dir.c_str());
   }
   else
     RCLCPP_ERROR(this->get_logger(), "KFDB corrected: save failed");

@@ -119,6 +119,12 @@ public:
   bool saveKeyframeDatabase();          // public for atexit handler
   bool saveCorrectedKeyframeDatabase(); // public for atexit handler
 
+  // Export trajectory + GNSS reference files in FlexCloud's input format
+  // (poses_GLIM.txt, gnss_reference.txt, README_export.txt) into out_dir.
+  bool exportFlexCloudFiles(const std::string &out_dir,
+                             const std::vector<c_lio::AppearanceEntry> &entries,
+                             const std::vector<geometry_msgs::msg::Pose> &poses);
+
 private:
   struct State;
   struct ImuMeas;

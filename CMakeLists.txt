@@ -184,6 +184,7 @@ add_library(c_lio_odom_component SHARED
   src/c_lio/odom/odom_keyframes.cc
   src/c_lio/odom/odom_relocalization.cc
   src/c_lio/odom/odom_services.cc
+  src/c_lio/odom/flexcloud_export.cc
   src/c_lio/odom/odom_submap_localization.cc
   src/c_lio/odom/odom_classic_mode.cc
   src/c_lio/odom/kfdb_io.cc
@@ -312,6 +313,12 @@ install(TARGETS
 
 install(DIRECTORY cfg launch
   DESTINATION share/${PROJECT_NAME}
+)
+
+install(PROGRAMS
+  scripts/flexcloud/validate_flexcloud_export.py
+  scripts/flexcloud/run_georeferencing_test.sh
+  DESTINATION share/${PROJECT_NAME}/scripts/flexcloud
 )
 
 install(DIRECTORY include/
