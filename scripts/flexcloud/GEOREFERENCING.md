@@ -310,3 +310,11 @@ cat ~/.ros/flexcloud/README_export.txt
 
 ./georeferencing.sh
 ```
+
+---
+
+## Only want to fix the map's orientation, not the full georeferencing?
+
+If you don't want translation/rubber-sheet warping — just rotate your
+existing map so it's heading-aligned with GNSS, in place, in its own local
+frame — see [`ROTATION_ALIGNMENT.md`](ROTATION_ALIGNMENT.md).
