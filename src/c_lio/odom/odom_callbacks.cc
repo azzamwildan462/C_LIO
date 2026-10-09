@@ -909,6 +909,7 @@ void c_lio::OdomNode::callbackPointCloud(const sensor_msgs::msg::PointCloud2::Sh
   {
     this->consecutive_gate_rejects_ = 0;
     this->last_gate_passed_ = true;
+    this->reject_history_p_.clear();
 
     // Save last known good forward speed from GICP-corrected state
     Eigen::Vector3f v_body = this->state.q.toRotationMatrix().inverse() * this->state.v.lin.w;
@@ -920,12 +921,36 @@ void c_lio::OdomNode::callbackPointCloud(const sensor_msgs::msg::PointCloud2::Sh
     this->consecutive_gate_rejects_++;
     this->last_gate_passed_ = false;
 
-    this->lidarPose.p = this->state.p;
-    this->lidarPose.q = this->state.q;
-    this->geo.prev_vel = this->state.v.lin.w;
-    this->T.block(0, 0, 3, 3) = this->state.q.toRotationMatrix();
-    this->T.block(0, 3, 3, 1) = this->state.p;
-    this->T_corr = Eigen::Matrix4f::Identity();
+    // Track raw GICP poses across consecutive rejects (before lidarPose gets
+    // overwritten below) — see tryAutoResync() for why.
+    this->reject_history_p_.push_back(this->lidarPose.p);
+    if (this->reject_history_p_.size() > c_lio::OdomNode::kRejectHistorySize)
+      this->reject_history_p_.pop_front();
+
+    bool resynced = false;
+    if (this->consecutive_gate_rejects_ >= this->gate_max_consecutive_rejects_)
+    {
+      resynced = this->tryAutoResync();
+    }
+
+    if (resynced)
+    {
+      // state.p/q now match GICP (set inside tryAutoResync()) — let this
+      // scan's fusion run as if the gate had accepted it, so the rest of
+      // the pipeline (updateState(), keyframe/submap bookkeeping) proceeds
+      // normally instead of special-casing a resync path everywhere else.
+      this->last_gate_passed_ = true;
+      this->consecutive_gate_rejects_ = 0;
+    }
+    else
+    {
+      this->lidarPose.p = this->state.p;
+      this->lidarPose.q = this->state.q;
+      this->geo.prev_vel = this->state.v.lin.w;
+      this->T.block(0, 0, 3, 3) = this->state.q.toRotationMatrix();
+      this->T.block(0, 3, 3, 1) = this->state.p;
+      this->T_corr = Eigen::Matrix4f::Identity();
+    }
   }
 
   // Always: update state, keyframes, submap (with GICP pose or IMU pose)
@@ -1031,6 +1056,21 @@ void c_lio::OdomNode::callbackPointCloud(const sensor_msgs::msg::PointCloud2::Sh
   // classic_kf_'s pose — see publishClassicToROS()'s comment).
   if (this->submap_method_ != "classic")
   {
+    // Pose per scan dengan stamp yang tepat (lihat scan_pose_pub_ di odom.h)
+    {
+      geometry_msgs::msg::PoseStamped sp;
+      sp.header.stamp = rclcpp::Time(static_cast<int64_t>(this->scan_stamp * 1e9));
+      sp.header.frame_id = this->odom_frame;
+      std::lock_guard<std::mutex> lock(this->geo.mtx);
+      sp.pose.position.x = this->lidarPose.p[0];
+      sp.pose.position.y = this->lidarPose.p[1];
+      sp.pose.position.z = this->lidarPose.p[2];
+      sp.pose.orientation.w = this->lidarPose.q.w();
+      sp.pose.orientation.x = this->lidarPose.q.x();
+      sp.pose.orientation.y = this->lidarPose.q.y();
+      sp.pose.orientation.z = this->lidarPose.q.z();
+      this->scan_pose_pub_->publish(sp);
+    }
     this->publish_thread = std::thread(&c_lio::OdomNode::publishToROS, this, published_cloud, raw_deskewed, this->T_corr);
     this->publish_thread.detach();
   }
@@ -1311,6 +1351,28 @@ void c_lio::OdomNode::callbackImu(const sensor_msgs::msg::Imu::SharedPtr imu_raw
         this->gtsam_imu_initialized_ = true;
         RCLCPP_INFO(this->get_logger(), "[odom] GTSAM nav state initialized after IMU calibration");
       }
+
+      // Seed the graph-fusion sliding window from the same calibrated
+      // pose/bias — reuses c_lio's existing stationary-start bootstrap
+      // rather than a GLIM-style moving-platform batch init (see
+      // graph_fusion.h design notes: this is a stronger precondition than
+      // GLIM needs, but it's what GEO/KF/EKF already depend on too).
+      if (this->fusion_method_ == c_lio::FusionMethod::GRAPH)
+      {
+        Eigen::Vector3f zero_v = Eigen::Vector3f::Zero();
+        this->graph_fusion_.init(this->graph_fusion_params_, imu_stamp_secs,
+                                  this->state.p, this->state.q, zero_v,
+                                  this->state.b.accel, this->state.b.gyro);
+        {
+          std::lock_guard<std::mutex> ilock(this->graph_imu_mtx_);
+          this->graph_bias_estimate_ = gtsam::imuBias::ConstantBias(
+              this->state.b.accel.cast<double>(), this->state.b.gyro.cast<double>());
+          if (this->graph_imu_preintegration_)
+            this->graph_imu_preintegration_->resetIntegrationAndSetBias(this->graph_bias_estimate_);
+        }
+        this->graph_fusion_initialized_ = true;
+        RCLCPP_INFO(this->get_logger(), "[odom] Graph fusion window initialized after IMU calibration");
+      }
     }
   }
   else
@@ -1330,6 +1392,15 @@ void c_lio::OdomNode::callbackImu(const sensor_msgs::msg::Imu::SharedPtr imu_raw
 
     Eigen::Vector3f lin_accel_corrected = (this->imu_accel_sm_ * lin_accel) - this->state.b.accel;
     Eigen::Vector3f ang_vel_corrected = ang_vel - this->state.b.gyro;
+
+    // Raw (extrinsic/scale-matrix-corrected, NOT bias-subtracted) values for
+    // odom/fusion/method:"graph" — see ImuMeas::lin_accel_raw/ang_vel_raw.
+    // Deliberately NOT subject to the use_2d_imu_ constraint below: a 2D
+    // angular/gravity constraint is incompatible with a full-3D ImuFactor
+    // gravity model, so graph mode is not intended to be combined with
+    // use_2d_imu_ in v1.
+    this->imu_meas.lin_accel_raw = this->imu_accel_sm_ * lin_accel;
+    this->imu_meas.ang_vel_raw = ang_vel;
 
     // use_2d_imu: constrain IMU to 2D plane
     // - Accel Z: replace with expected gravity in body frame (not zero! zero causes freefall)

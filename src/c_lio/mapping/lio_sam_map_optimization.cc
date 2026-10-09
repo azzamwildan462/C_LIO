@@ -14,6 +14,72 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+
+#include <pcl/common/io.h>
+#include <pcl/features/fpfh_omp.h>
+#include <pcl/features/normal_3d_omp.h>
+#include <pcl/registration/sample_consensus_prerejective.h>
+
+namespace
+{
+// Global registration (FPFH + RANSAC) for loop candidates whose two passes are far apart in the
+// graph (long loops: metres + tens of degrees). Returns T (source -> target, world frame).
+bool fpfhGlobalRegister(const pcl::PointCloud<PointType> &src_in, const pcl::PointCloud<PointType> &tgt_in,
+                        double voxel, double normal_r, double feat_r, double max_corr, double inlier_frac,
+                        int iters, Eigen::Matrix4f &T_out, float &inlier_ratio)
+{
+    using P = pcl::PointXYZ;
+    auto prep = [&](const pcl::PointCloud<PointType> &in, pcl::PointCloud<P>::Ptr &out,
+                    pcl::PointCloud<pcl::Normal>::Ptr &nrm, pcl::PointCloud<pcl::FPFHSignature33>::Ptr &f)
+    {
+        pcl::PointCloud<P>::Ptr xyz(new pcl::PointCloud<P>());
+        pcl::copyPointCloud(in, *xyz);
+        out.reset(new pcl::PointCloud<P>());
+        pcl::VoxelGrid<P> ds;
+        ds.setLeafSize(voxel, voxel, voxel);
+        ds.setInputCloud(xyz);
+        ds.filter(*out);
+        nrm.reset(new pcl::PointCloud<pcl::Normal>());
+        pcl::NormalEstimationOMP<P, pcl::Normal> ne;
+        ne.setInputCloud(out);
+        ne.setRadiusSearch(normal_r);
+        ne.compute(*nrm);
+        f.reset(new pcl::PointCloud<pcl::FPFHSignature33>());
+        pcl::FPFHEstimationOMP<P, pcl::Normal, pcl::FPFHSignature33> fe;
+        fe.setInputCloud(out);
+        fe.setInputNormals(nrm);
+        fe.setRadiusSearch(feat_r);
+        fe.compute(*f);
+    };
+    pcl::PointCloud<P>::Ptr s, t;
+    pcl::PointCloud<pcl::Normal>::Ptr sn, tn;
+    pcl::PointCloud<pcl::FPFHSignature33>::Ptr sf, tf;
+    prep(src_in, s, sn, sf);
+    prep(tgt_in, t, tn, tf);
+    if (s->size() < 100 || t->size() < 100)
+        return false;
+    pcl::SampleConsensusPrerejective<P, P, pcl::FPFHSignature33> sac;
+    sac.setInputSource(s);
+    sac.setSourceFeatures(sf);
+    sac.setInputTarget(t);
+    sac.setTargetFeatures(tf);
+    sac.setMaximumIterations(iters);
+    sac.setNumberOfSamples(3);
+    sac.setCorrespondenceRandomness(3);
+    sac.setSimilarityThreshold(0.9f);
+    sac.setMaxCorrespondenceDistance(max_corr);
+    sac.setInlierFraction(static_cast<float>(inlier_frac));
+    pcl::PointCloud<P> aligned;
+    sac.align(aligned);
+    if (!sac.hasConverged())
+        return false;
+    T_out = sac.getFinalTransformation();
+    inlier_ratio = s->empty() ? 0.f : static_cast<float>(sac.getInliers().size()) / static_cast<float>(s->size());
+    return true;
+}
+} // namespace
 
 using gtsam::symbol_shorthand::X; // Pose3 variables
 
@@ -74,6 +140,8 @@ c_lio::LioSamMapOptimizationNode::LioSamMapOptimizationNode(const rclcpp::NodeOp
     this->corrected_fusion_path_pub_ = this->create_publisher<nav_msgs::msg::Path>("corrected_fusion_path", 1);
     this->corrected_fusion_odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("corrected_fusion_odom", 1);
     this->corrected_fusion_path_.header.frame_id = this->map_frame_;
+    if (this->ground_enabled_)
+        this->ground_marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("ground_planes", 1);
 
     // --- Odom subscriber (for corrected fusion pose at odom rate) ---
     this->odom_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -83,6 +151,20 @@ c_lio::LioSamMapOptimizationNode::LioSamMapOptimizationNode(const rclcpp::NodeOp
         "odom", rclcpp::SensorDataQoS(),
         std::bind(&c_lio::LioSamMapOptimizationNode::callbackOdom, this, std::placeholders::_1),
         odom_sub_opt);
+
+    // --- IMU subscriber (gravity / attitude factors) ---
+    if (this->gravity_enabled_ && !this->gravity_imu_topic_.empty())
+    {
+        this->imu_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        auto imu_sub_opt = rclcpp::SubscriptionOptions();
+        imu_sub_opt.callback_group = this->imu_cb_group_;
+        this->imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
+            this->gravity_imu_topic_, rclcpp::SensorDataQoS(),
+            std::bind(&c_lio::LioSamMapOptimizationNode::callbackImu, this, std::placeholders::_1),
+            imu_sub_opt);
+        RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Gravity factor ON: imu=%s window=+-%.1fs sigma=%.1fdeg",
+                    this->gravity_imu_topic_.c_str(), this->gravity_window_, this->gravity_sigma_deg_);
+    }
 
     // --- TF broadcaster ---
     if (this->tf_map_odom_source_ == "lio_sam_opt")
@@ -110,7 +192,11 @@ c_lio::LioSamMapOptimizationNode::LioSamMapOptimizationNode(const rclcpp::NodeOp
     // --- Visualization timer (corrected path/map) ---
     this->vis_timer_ = this->create_wall_timer(
         std::chrono::duration<double>(this->publish_interval_),
-        std::bind(&c_lio::LioSamMapOptimizationNode::publishCorrectedData, this));
+        [this]()
+        {
+            this->publishCorrectedData();
+            this->publishGroundMarkers();
+        });
 
     // --- Auto-save timer ---
     // Created regardless of mode; autoSave() itself no-ops while in localization
@@ -238,6 +324,47 @@ void c_lio::LioSamMapOptimizationNode::getParams()
     double gps_lc_r = 20.0;
     c_lio::declare_param(this, "gps/lc_search_radius", gps_lc_r, 20.0);
     this->gps_lc_search_radius_ = static_cast<float>(gps_lc_r);
+    c_lio::declare_param(this, "gps/lc_min_time_gap", this->gps_lc_min_time_gap_, -1.0);
+    c_lio::declare_param(this, "gps/warmup_s", this->gps_warmup_s_, 0.0);
+    c_lio::declare_param(this, "gps/reacq_gap_s", this->gps_reacq_gap_s_, 5.0);
+    c_lio::declare_param(this, "gps/yaw_calib_dist", this->gps_yaw_calib_dist_, 5.0);
+    c_lio::declare_param(this, "gps/robust_kernel", this->gps_robust_kernel_, std::string("none"));
+    c_lio::declare_param(this, "gps/robust_param", this->gps_robust_param_, 1.0);
+    c_lio::declare_param(this, "gps/lc_fused_cloud", this->gps_lc_fused_cloud_, true);
+    c_lio::declare_param(this, "loop_closure/distance_first", this->lc_distance_first_, false);
+    c_lio::declare_param(this, "loop_closure/coarse_max_corr", this->lc_coarse_max_corr_, 0.0);
+    c_lio::declare_param(this, "loop_closure/coarse_voxel", this->lc_coarse_voxel_, 1.0);
+    c_lio::declare_param(this, "loop_closure/min_inlier_ratio", this->lc_min_inlier_ratio_, 0.0);
+    c_lio::declare_param(this, "loop_closure/inlier_dist", this->lc_inlier_dist_, 0.5);
+    c_lio::declare_param(this, "loop_closure/max_correction", this->lc_max_correction_, 0.0);
+    c_lio::declare_param(this, "loop_closure/max_correction_z", this->lc_max_correction_z_, 0.0);
+    c_lio::declare_param(this, "loop_closure/search_2d", this->lc_search_2d_, false);
+    c_lio::declare_param(this, "loop_closure/max_rot_correction_deg", this->lc_max_rot_correction_deg_, 0.0);
+    c_lio::declare_param(this, "gps/elevation_sigma", this->gps_elevation_sigma_, 0.0);
+    c_lio::declare_param(this, "ground/chain_max_dist", this->ground_chain_max_dist_, 0.0);
+    c_lio::declare_param(this, "loop_closure/global_registration", this->lc_global_reg_, false);
+    c_lio::declare_param(this, "loop_closure/global_min_dt", this->lc_global_min_dt_, 120.0);
+    c_lio::declare_param(this, "loop_closure/fpfh_voxel", this->lc_fpfh_voxel_, 0.5);
+    c_lio::declare_param(this, "loop_closure/fpfh_normal_radius", this->lc_fpfh_normal_r_, 1.0);
+    c_lio::declare_param(this, "loop_closure/fpfh_feature_radius", this->lc_fpfh_feature_r_, 2.5);
+    c_lio::declare_param(this, "loop_closure/ransac_max_corr", this->lc_ransac_max_corr_, 1.5);
+    c_lio::declare_param(this, "loop_closure/ransac_inlier_fraction", this->lc_ransac_inlier_frac_, 0.25);
+    c_lio::declare_param(this, "loop_closure/ransac_iterations", this->lc_ransac_iters_, 50000);
+    c_lio::declare_param(this, "gravity/enabled", this->gravity_enabled_, false);
+    c_lio::declare_param(this, "gravity/imu_topic", this->gravity_imu_topic_, std::string(""));
+    c_lio::declare_param(this, "gravity/window", this->gravity_window_, 1.0);
+    c_lio::declare_param(this, "gravity/sigma_deg", this->gravity_sigma_deg_, 3.0);
+    c_lio::declare_param(this, "gravity/huber_k", this->gravity_huber_k_, 1.345);
+    c_lio::declare_param(this, "gravity/max_dev", this->gravity_max_dev_, 0.1);
+    {
+        std::vector<double> rpy{0.0, 0.0, 0.0};
+        c_lio::declare_param(this, "gravity/body_imu_rpy", rpy, rpy);  // deg, IMU frame -> keyframe body frame
+        if (rpy.size() == 3)
+            this->gravity_R_body_imu_ = (Eigen::AngleAxisd(rpy[2] * M_PI / 180.0, Eigen::Vector3d::UnitZ()) *
+                                         Eigen::AngleAxisd(rpy[1] * M_PI / 180.0, Eigen::Vector3d::UnitY()) *
+                                         Eigen::AngleAxisd(rpy[0] * M_PI / 180.0, Eigen::Vector3d::UnitX()))
+                                            .toRotationMatrix();
+    }
     double fused_dr = 0.5;
     c_lio::declare_param(this, "gps/fused_drift_rate", fused_dr, 0.5);
     this->fused_drift_rate_ = static_cast<float>(fused_dr);
@@ -264,6 +391,41 @@ void c_lio::LioSamMapOptimizationNode::getParams()
     c_lio::declare_param(this, "odom_prior_noise/rotation", this->odom_prior_noise_rot_, 1.0);
     c_lio::declare_param(this, "odom_prior_noise/translation", this->odom_prior_noise_trans_, 100.0);
     c_lio::declare_param(this, "loop_noise/multiplier", this->loop_noise_multiplier_, 0.001);
+    // Prior on the first keyframe. Defaults: roll/pitch tight, yaw + xyz free (so GPS can move the graph).
+    // With tight odometry/ground/loop noise the free xyz (1e8) makes iSAM2 ill-conditioned
+    // (IndeterminantLinearSystem); anchor it when GPS is not used.
+    {
+        double rp, yaw, trans;
+        c_lio::declare_param(this, "first_prior/roll_pitch_variance", rp, 1e-2);
+        c_lio::declare_param(this, "first_prior/yaw_variance", yaw, M_PI * M_PI);
+        c_lio::declare_param(this, "first_prior/translation_variance", trans, 1e8);
+        this->first_prior_variances_ << rp, rp, yaw, trans, trans, trans;
+    }
+    // Defaults keep the original behaviour (plain Gaussian, no floor)
+    c_lio::declare_param(this, "loop_noise/min_variance", this->loop_noise_min_variance_, 0.0);
+    c_lio::declare_param(this, "loop_noise/robust_kernel", this->loop_robust_kernel_, std::string("none"));
+    c_lio::declare_param(this, "loop_noise/robust_param", this->loop_robust_param_, 1.0);
+
+    // Ground plane constraint (piecewise OrientedPlane3 landmarks, see lio_sam_ground.cc)
+    c_lio::declare_param(this, "ground/enabled", this->ground_enabled_, false);
+    c_lio::declare_param(this, "ground/z_min", this->ground_z_min_, -3.0);
+    c_lio::declare_param(this, "ground/z_max", this->ground_z_max_, -0.2);
+    c_lio::declare_param(this, "ground/z_window", this->ground_z_window_, 0.4);
+    c_lio::declare_param(this, "ground/sensor_height", this->ground_sensor_height_, 0.0);
+    c_lio::declare_param(this, "ground/height_init_count", this->ground_height_init_count_, 10);
+    c_lio::declare_param(this, "ground/max_range", this->ground_max_range_, 20.0);
+    c_lio::declare_param(this, "ground/box_x", this->ground_box_x_, 0.0);
+    c_lio::declare_param(this, "ground/box_y", this->ground_box_y_, 0.0);
+    c_lio::declare_param(this, "ground/ransac_dist", this->ground_ransac_dist_, 0.1);
+    c_lio::declare_param(this, "ground/ransac_iters", this->ground_ransac_iters_, 200);
+    c_lio::declare_param(this, "ground/min_inliers", this->ground_min_inliers_, 300);
+    c_lio::declare_param(this, "ground/max_tilt_deg", this->ground_max_tilt_deg_, 15.0);
+    c_lio::declare_param(this, "ground/assoc_angle_deg", this->ground_assoc_angle_deg_, 2.0);
+    c_lio::declare_param(this, "ground/assoc_dist", this->ground_assoc_dist_, 0.15);
+    c_lio::declare_param(this, "ground/max_extent", this->ground_max_extent_, 30.0);
+    c_lio::declare_param(this, "ground/noise_normal", this->ground_noise_normal_, 0.02);
+    c_lio::declare_param(this, "ground/noise_dist", this->ground_noise_dist_, 0.05);
+    c_lio::declare_param(this, "ground/huber_k", this->ground_huber_k_, 1.345);
 
     // Map save
     c_lio::declare_param(this, "map/mode", this->map_mode_, std::string("mapping"));
@@ -475,7 +637,8 @@ void c_lio::LioSamMapOptimizationNode::callbackKeyframe(
             float gps_dist = gps_delta.head<2>().norm();
             float odom_dist = odom_delta.head<2>().norm();
 
-            if (gps_dist > 5.0f && odom_dist > 5.0f)
+            const float calib_d = static_cast<float>(this->gps_yaw_calib_dist_);
+            if (gps_dist > calib_d && odom_dist > calib_d)
             {
                 // Compute yaw offset: angle from ENU direction to odom direction
                 float gps_yaw = std::atan2(gps_delta[1], gps_delta[0]);
@@ -526,6 +689,17 @@ void c_lio::LioSamMapOptimizationNode::callbackKeyframe(
         }
     }
 
+    // Ground plane detection (RANSAC, outside the lock)
+    gtsam::OrientedPlane3 ground_plane;
+    bool ground_ok = false;
+    if (this->ground_enabled_)
+    {
+        int ground_inliers = 0;
+        ground_ok = this->detectGroundPlane(kf, ground_plane, ground_inliers);
+        if (!ground_ok)
+            this->ground_fail_count_++;
+    }
+
     // Brief lock: add keyframe + factors, then release immediately
     {
         std::lock_guard<std::mutex> lock(this->keyframes_mtx_);
@@ -536,7 +710,7 @@ void c_lio::LioSamMapOptimizationNode::callbackKeyframe(
         if (idx == 0)
         {
             auto prior_noise = gtsam::noiseModel::Diagonal::Variances(
-                (gtsam::Vector(6) << 1e-2, 1e-2, M_PI * M_PI, 1e8, 1e8, 1e8).finished());
+                this->first_prior_variances_);
             this->gtsam_graph_.add(gtsam::PriorFactor<gtsam::Pose3>(X(0), current_pose, prior_noise));
             this->initial_estimate_.insert(X(0), current_pose);
         }
@@ -553,11 +727,16 @@ void c_lio::LioSamMapOptimizationNode::callbackKeyframe(
             this->initial_estimate_.insert(X(idx), current_pose);
         }
 
+        if (ground_ok)
+            this->addGroundFactor(idx, kf, ground_plane);
+
         if (this->map_correction_enabled_)
         {
             this->addGPSFactor(idx, kf);
             this->addLoopFactors();
         }
+        if (this->gravity_enabled_)
+            this->addGravityFactors(idx, rclcpp::Time(msg->header.stamp).seconds());
         // Push keyframe BEFORE updateISAM so that if it fails and rebuilds,
         // the rebuild loop includes this keyframe (prevents infinite rebuild loop)
         this->keyframes_.push_back(kf);
@@ -608,6 +787,36 @@ void c_lio::LioSamMapOptimizationNode::callbackGPS(const sensor_msgs::msg::NavSa
     if (msg->status.status < sensor_msgs::msg::NavSatStatus::STATUS_FIX)
         return;
 
+    // Stale fix: some receivers (e.g. phone GPS in a tunnel) keep re-publishing the last fix with
+    // a valid status. An identical lat/lon to the previous message is not a new measurement.
+    {
+        static double last_lat = std::numeric_limits<double>::quiet_NaN();
+        static double last_lon = std::numeric_limits<double>::quiet_NaN();
+        const bool stale = (msg->latitude == last_lat && msg->longitude == last_lon);
+        last_lat = msg->latitude;
+        last_lon = msg->longitude;
+        if (stale)
+            return;
+    }
+
+    // Warm-up after (re)acquisition: the first fixes after a cold start or a tunnel are the worst
+    // (phone GPS: tens of metres while still reporting a few metres accuracy)
+    if (this->gps_warmup_s_ > 0.0)
+    {
+        const double tv = rclcpp::Time(msg->header.stamp).seconds();
+        if (this->gps_last_valid_t_ < 0.0 || tv - this->gps_last_valid_t_ > this->gps_reacq_gap_s_)
+        {
+            this->gps_reacq_t_ = tv;
+            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] GPS (re)acquired -> ignoring fixes for %.0f s", this->gps_warmup_s_);
+        }
+        this->gps_last_valid_t_ = tv;
+        if (tv - this->gps_reacq_t_ < this->gps_warmup_s_)
+        {
+            this->gps_warmup_dropped_++;
+            return;
+        }
+    }
+
     float h_acc = std::sqrt(static_cast<float>(msg->position_covariance[0]));
     if (h_acc > this->gps_min_accuracy_ && msg->position_covariance_type != 0)
         return;
@@ -640,6 +849,15 @@ void c_lio::LioSamMapOptimizationNode::callbackOdom(const nav_msgs::msg::Odometr
     Eigen::Isometry3d odom_pose = Eigen::Isometry3d::Identity();
     odom_pose.linear() = q.toRotationMatrix();
     odom_pose.translation() = t;
+
+    if (this->gravity_enabled_)
+    {
+        std::lock_guard<std::mutex> lk(this->grav_mtx_);
+        const double ts = rclcpp::Time(msg->header.stamp).seconds();
+        this->grav_odom_buf_.emplace_back(ts, q.normalized());
+        while (!this->grav_odom_buf_.empty() && this->grav_odom_buf_.front().first < ts - 300.0)
+            this->grav_odom_buf_.pop_front();
+    }
 
     // ===== KF PREDICT: apply differential odom =====
     if (this->prev_odom_valid_)
@@ -835,14 +1053,21 @@ void c_lio::LioSamMapOptimizationNode::addGPSFactor(int idx, const Keyframe &kf)
 
     float noise_x = h_sigma * h_sigma;
     float noise_y = h_sigma * h_sigma;
-    float noise_z = this->use_gps_elevation_ ? (h_sigma * h_sigma) : 1000.0f;
+    float z_sigma = std::max(h_sigma, static_cast<float>(this->gps_elevation_sigma_));
+    float noise_z = this->use_gps_elevation_ ? (z_sigma * z_sigma) : 1000.0f;
 
     gtsam::Vector3 gps_noise_vec;
     gps_noise_vec << noise_x, noise_y, noise_z;
-    auto gps_noise = gtsam::noiseModel::Diagonal::Variances(gps_noise_vec);
+    gtsam::SharedNoiseModel gps_noise = gtsam::noiseModel::Diagonal::Variances(gps_noise_vec);
+    if (this->gps_robust_kernel_ == "cauchy")
+        gps_noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Cauchy::Create(this->gps_robust_param_), gps_noise);
+    else if (this->gps_robust_kernel_ == "huber")
+        gps_noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Huber::Create(this->gps_robust_param_), gps_noise);
 
-    gtsam::GPSFactor gps_factor(X(idx), gtsam::Point3(gps_x, gps_y, gps_z), gps_noise);
-    this->gtsam_graph_.add(gps_factor);
+    this->addExtraFactor(boost::make_shared<gtsam::GPSFactor>(
+        X(idx), gtsam::Point3(gps_x, gps_y, gps_z), gps_noise));
     this->gps_factor_count_++;
 
     this->a_loop_is_closed_ = true;
@@ -863,7 +1088,7 @@ void c_lio::LioSamMapOptimizationNode::addLoopFactors()
 
     for (const auto &lc : this->loop_queue_)
     {
-        this->gtsam_graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
+        this->addExtraFactor(boost::make_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
             X(lc.from_idx), X(lc.to_idx), lc.relative_pose, lc.noise));
     }
 
@@ -904,53 +1129,32 @@ bool c_lio::LioSamMapOptimizationNode::updateISAM()
     catch (const gtsam::IndeterminantLinearSystemException &e)
     {
         RCLCPP_WARN(this->get_logger(),
-                    "[lio_sam_opt] Indeterminant linear system — rebuilding iSAM2 from last good state");
+                    "[lio_sam_opt] Indeterminant linear system near %s — rebuilding iSAM2 from last good state",
+                    gtsam::DefaultKeyFormatter(e.nearbyVariable()).c_str());
         this->gtsam_graph_.resize(0);
         this->initial_estimate_.clear();
         this->a_loop_is_closed_ = false;
 
-        // Rebuild iSAM2 from keyframe odometry factors only (drop problematic factors)
+        // Rebuild iSAM2 keeping ground/loop/GPS factors; if that fails again,
+        // fall back to odometry factors only (drops the problematic factors).
         try
         {
-            gtsam::NonlinearFactorGraph clean_graph;
-            gtsam::Values clean_values;
-            int num_kf = static_cast<int>(this->keyframes_.size());
-
-            for (int i = 0; i < num_kf; ++i)
-            {
-                gtsam::Pose3 pose_i = this->isometryToGtsamPose(this->keyframes_[i].pose);
-                clean_values.insert(X(i), pose_i);
-
-                if (i == 0)
-                {
-                    auto prior_noise = gtsam::noiseModel::Diagonal::Variances(
-                        (gtsam::Vector(6) << 1e-2, 1e-2, M_PI * M_PI, 1e8, 1e8, 1e8).finished());
-                    clean_graph.add(gtsam::PriorFactor<gtsam::Pose3>(X(0), pose_i, prior_noise));
-                }
-                else
-                {
-                    gtsam::Pose3 pose_prev = this->isometryToGtsamPose(this->keyframes_[i - 1].pose);
-                    gtsam::Pose3 relative = pose_prev.between(pose_i);
-                    auto odom_noise = gtsam::noiseModel::Diagonal::Variances(
-                        (gtsam::Vector(6) << this->odom_noise_rot_, this->odom_noise_rot_, this->odom_noise_rot_,
-                         this->odom_noise_trans_, this->odom_noise_trans_, this->odom_noise_trans_)
-                            .finished());
-                    clean_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(X(i - 1), X(i), relative, odom_noise));
-                }
-            }
-
-            gtsam::ISAM2Params isam_params;
-            isam_params.relinearizeThreshold = this->isam_relinearize_threshold_;
-            isam_params.relinearizeSkip = this->isam_relinearize_skip_;
-            delete this->isam_;
-            this->isam_ = new gtsam::ISAM2(isam_params);
-            this->isam_->update(clean_graph, clean_values);
-            this->isam_current_estimate_ = this->isam_->calculateEstimate();
-            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] iSAM2 rebuilt with %d clean keyframes", num_kf);
+            this->rebuildISAM(true);
         }
         catch (const std::exception &rebuild_e)
         {
-            RCLCPP_ERROR(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild failed: %s", rebuild_e.what());
+            RCLCPP_WARN(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild with extra factors failed: %s", rebuild_e.what());
+            try
+            {
+                this->rebuildISAM(false);
+                this->extra_factors_.resize(0);
+                this->ground_segments_.clear();
+                this->ground_active_ = -1;
+            }
+            catch (const std::exception &e2)
+            {
+                RCLCPP_ERROR(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild failed: %s", e2.what());
+            }
         }
         return false;
     }
@@ -962,48 +1166,26 @@ bool c_lio::LioSamMapOptimizationNode::updateISAM()
         this->initial_estimate_.clear();
         this->a_loop_is_closed_ = false;
 
-        // Rebuild iSAM2 from scratch (same as IndeterminantLinearSystem handler)
+        // Rebuild iSAM2 keeping ground/loop/GPS factors; if that fails again,
+        // fall back to odometry factors only (drops the problematic factors).
         try
         {
-            gtsam::NonlinearFactorGraph clean_graph;
-            gtsam::Values clean_values;
-            int num_kf = static_cast<int>(this->keyframes_.size());
-
-            for (int i = 0; i < num_kf; ++i)
-            {
-                gtsam::Pose3 pose_i = this->isometryToGtsamPose(this->keyframes_[i].pose);
-                clean_values.insert(X(i), pose_i);
-
-                if (i == 0)
-                {
-                    auto prior_noise = gtsam::noiseModel::Diagonal::Variances(
-                        (gtsam::Vector(6) << 1e-2, 1e-2, M_PI * M_PI, 1e8, 1e8, 1e8).finished());
-                    clean_graph.add(gtsam::PriorFactor<gtsam::Pose3>(X(0), pose_i, prior_noise));
-                }
-                else
-                {
-                    gtsam::Pose3 pose_prev = this->isometryToGtsamPose(this->keyframes_[i - 1].pose);
-                    gtsam::Pose3 relative = pose_prev.between(pose_i);
-                    auto odom_noise = gtsam::noiseModel::Diagonal::Variances(
-                        (gtsam::Vector(6) << this->odom_noise_rot_, this->odom_noise_rot_, this->odom_noise_rot_,
-                         this->odom_noise_trans_, this->odom_noise_trans_, this->odom_noise_trans_)
-                            .finished());
-                    clean_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(X(i - 1), X(i), relative, odom_noise));
-                }
-            }
-
-            gtsam::ISAM2Params isam_params;
-            isam_params.relinearizeThreshold = this->isam_relinearize_threshold_;
-            isam_params.relinearizeSkip = this->isam_relinearize_skip_;
-            delete this->isam_;
-            this->isam_ = new gtsam::ISAM2(isam_params);
-            this->isam_->update(clean_graph, clean_values);
-            this->isam_current_estimate_ = this->isam_->calculateEstimate();
-            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] iSAM2 rebuilt after exception with %d keyframes", num_kf);
+            this->rebuildISAM(true);
         }
         catch (const std::exception &rebuild_e)
         {
-            RCLCPP_ERROR(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild failed: %s", rebuild_e.what());
+            RCLCPP_WARN(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild with extra factors failed: %s", rebuild_e.what());
+            try
+            {
+                this->rebuildISAM(false);
+                this->extra_factors_.resize(0);
+                this->ground_segments_.clear();
+                this->ground_active_ = -1;
+            }
+            catch (const std::exception &e2)
+            {
+                RCLCPP_ERROR(this->get_logger(), "[lio_sam_opt] iSAM2 rebuild failed: %s", e2.what());
+            }
         }
         return false;
     }
@@ -1178,11 +1360,19 @@ bool c_lio::LioSamMapOptimizationNode::detectLoopClosureDistance(int &loop_cur, 
         return false;
 
     // KD-tree radius search
-    this->kdtree_history_keyposes_->setInputCloud(this->keyframe_poses_3d_);
+    // search_2d: horizontal distance only, so a revisit is still found when odometry z has drifted
+    pcl::PointCloud<pcl::PointXYZ>::Ptr search_poses = this->keyframe_poses_3d_;
+    if (this->lc_search_2d_)
+    {
+        search_poses.reset(new pcl::PointCloud<pcl::PointXYZ>(*this->keyframe_poses_3d_));
+        for (auto &p : search_poses->points)
+            p.z = 0.f;
+    }
+    this->kdtree_history_keyposes_->setInputCloud(search_poses);
     std::vector<int> search_ind;
     std::vector<float> search_dist;
     this->kdtree_history_keyposes_->radiusSearch(
-        this->keyframe_poses_3d_->back(),
+        search_poses->back(),
         this->history_keyframe_search_radius_,
         search_ind, search_dist, 0);
 
@@ -1276,11 +1466,12 @@ bool c_lio::LioSamMapOptimizationNode::detectLoopClosureGPS(int &loop_cur, int &
         if (!cand_kf.fused_valid)
             continue;
 
-        // Temporal constraint
+        // Temporal constraint (gps/lc_min_time_gap: skip keyframes of the same pass, which are
+        // always the nearest ones when the GPS error is larger than the keyframe spacing)
         double dt = std::abs(
             rclcpp::Time(cur_kf.timestamp).seconds() -
             rclcpp::Time(cand_kf.timestamp).seconds());
-        if (dt < this->history_keyframe_search_time_diff_)
+        if (dt < std::max(this->history_keyframe_search_time_diff_, this->gps_lc_min_time_gap_))
             continue;
 
         // Fused pose distance (2D)
@@ -1308,6 +1499,98 @@ bool c_lio::LioSamMapOptimizationNode::detectLoopClosureGPS(int &loop_cur, int &
     return (loop_pre >= 0);
 }
 
+void c_lio::LioSamMapOptimizationNode::callbackImu(const sensor_msgs::msg::Imu::SharedPtr msg)
+{
+    const Eigen::Vector3d f(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+    if (!f.allFinite() || f.norm() < 1e-6)
+        return;
+    const double ts = rclcpp::Time(msg->header.stamp).seconds();
+    std::lock_guard<std::mutex> lk(this->grav_mtx_);
+    this->grav_imu_buf_.emplace_back(ts, f);
+    while (!this->grav_imu_buf_.empty() && this->grav_imu_buf_.front().first < ts - 300.0)
+        this->grav_imu_buf_.pop_front();
+    // long-term gravity magnitude (unit-free: works for g and m/s^2)
+    this->grav_norm_est_ = (this->grav_norm_est_ < 0.0) ? f.norm() : 0.999 * this->grav_norm_est_ + 0.001 * f.norm();
+}
+
+void c_lio::LioSamMapOptimizationNode::addGravityFactors(int new_idx, double new_t)
+{
+    // caller holds keyframes_mtx_; lock order keyframes_mtx_ -> grav_mtx_
+    std::lock_guard<std::mutex> lk(this->grav_mtx_);
+    this->grav_pending_.emplace_back(new_idx, new_t);
+    if (this->grav_imu_buf_.empty() || this->grav_odom_buf_.size() < 2)
+        return;
+    const double imu_last = this->grav_imu_buf_.back().first;
+    const double odom_last = this->grav_odom_buf_.back().first;
+    auto rot_at = [&](double t, Eigen::Quaterniond &q) -> bool {
+        const auto &b = this->grav_odom_buf_;
+        if (t < b.front().first || t > b.back().first)
+            return false;
+        auto it = std::lower_bound(b.begin(), b.end(), t,
+                                   [](const std::pair<double, Eigen::Quaterniond> &e, double v) { return e.first < v; });
+        if (it == b.begin())
+        {
+            q = it->second;
+            return true;
+        }
+        auto p = std::prev(it);
+        const double a = (it->first > p->first) ? (t - p->first) / (it->first - p->first) : 0.0;
+        q = p->second.slerp(a, it->second);
+        return true;
+    };
+    const double w = this->gravity_window_;
+    while (!this->grav_pending_.empty())
+    {
+        const auto [idx, t] = this->grav_pending_.front();
+        if (t + w > imu_last || t + w > odom_last)
+            break; // window not complete yet
+        this->grav_pending_.pop_front();
+        if (idx == new_idx)
+            continue; // X(new_idx) is being inserted in this update; skip (rare: only if data already ahead)
+        Eigen::Quaterniond q_kf;
+        if (!rot_at(t, q_kf) || t - w < this->grav_imu_buf_.front().first)
+        {
+            this->gravity_reject_count_++;  // window no longer in the buffers (back-end lagging)
+            continue;
+        }
+        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+        int n = 0;
+        auto it0 = std::lower_bound(this->grav_imu_buf_.begin(), this->grav_imu_buf_.end(), t - w,
+                                    [](const std::pair<double, Eigen::Vector3d> &e, double v) { return e.first < v; });
+        for (auto it = it0; it != this->grav_imu_buf_.end(); ++it)
+        {
+            const auto &e = *it;
+            if (e.first > t + w)
+                break;
+            Eigen::Quaterniond q;
+            if (!rot_at(e.first, q))
+                continue;
+            sum += q * (this->gravity_R_body_imu_ * e.second); // specific force in the odom frame
+            ++n;
+        }
+        if (n < 10)
+            continue;
+        const Eigen::Vector3d up_odom = sum / n;
+        if (this->grav_norm_est_ > 0.0 &&
+            std::abs(up_odom.norm() - this->grav_norm_est_) > this->gravity_max_dev_ * this->grav_norm_est_)
+        {
+            this->gravity_reject_count_++;
+            continue; // strong acceleration in the window
+        }
+        const Eigen::Vector3d up_body = q_kf.conjugate() * up_odom; // keyframe body frame
+        auto base = gtsam::noiseModel::Isotropic::Sigma(2, this->gravity_sigma_deg_ * M_PI / 180.0);
+        auto model = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Huber::Create(this->gravity_huber_k_), base);
+        this->addExtraFactor(boost::make_shared<gtsam::Pose3AttitudeFactor>(
+            X(idx), gtsam::Unit3(0.0, 0.0, 1.0), model, gtsam::Unit3(up_body)));
+        this->gravity_factor_count_++;
+        if (this->gravity_factor_count_ % 500 == 1)
+            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Gravity factors: %d added, %d rejected (kf %d, tilt %.1f deg)",
+                        this->gravity_factor_count_, this->gravity_reject_count_, idx,
+                        std::acos(std::max(-1.0, std::min(1.0, up_odom.normalized().z()))) * 180.0 / M_PI);
+    }
+}
+
 void c_lio::LioSamMapOptimizationNode::performLoopClosure()
 {
     // ---- Phase 1: brief lock to detect candidates + build clouds ----
@@ -1317,6 +1600,14 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
     pcl::PointCloud<PointType>::Ptr cur_keyframe_cloud(new pcl::PointCloud<PointType>());
     pcl::PointCloud<PointType>::Ptr prev_keyframe_cloud(new pcl::PointCloud<PointType>());
     Eigen::Isometry3d cur_pose_snap, pre_pose_snap;
+    double cur_t_snap = 0.0, pre_t_snap = 0.0;
+
+    // T_map_odom copied before taking keyframes_mtx_ (not-yet-optimized keyframes are in the odom frame)
+    Eigen::Isometry3d T_map_odom = Eigen::Isometry3d::Identity();
+    {
+        std::lock_guard<std::mutex> lk(this->tf_map_odom_mtx_);
+        T_map_odom = this->T_map_odom_cached_;
+    }
 
     {
         std::lock_guard<std::mutex> lock(this->keyframes_mtx_);
@@ -1325,9 +1616,12 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
             return;
 
         // Detection order: GPS-fused first (primary), then distance, then SC++
-        if (this->gps_enabled_)
+        // (loop_closure/distance_first: distance on graph poses first, GPS only as fallback)
+        if (this->lc_distance_first_)
+            found_distance = this->detectLoopClosureDistance(loop_cur, loop_pre);
+        if (!found_distance && this->gps_enabled_)
             found_gps = this->detectLoopClosureGPS(loop_cur, loop_pre);
-        if (!found_gps)
+        if (!found_gps && !found_distance && !this->lc_distance_first_)
             found_distance = this->detectLoopClosureDistance(loop_cur, loop_pre);
         if (!found_gps && !found_distance)
             found_sc = this->detectLoopClosureSC(loop_cur, loop_pre, sc_shift);
@@ -1337,8 +1631,22 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
 
         // Snapshot poses + build clouds
         int num_opt = static_cast<int>(this->optimized_poses_.size());
+        auto graph_pose = [&](int i) -> Eigen::Isometry3d {
+            return (i < num_opt) ? this->gtsamPoseToIsometry(this->optimized_poses_[i])
+                                 : Eigen::Isometry3d(T_map_odom * this->keyframes_[i].pose);
+        };
+        const bool use_fused = found_gps && this->gps_lc_fused_cloud_;
+        cur_t_snap = rclcpp::Time(this->keyframes_[loop_cur].timestamp).seconds();
+        pre_t_snap = rclcpp::Time(this->keyframes_[loop_pre].timestamp).seconds();
 
-        if (found_gps)
+        if (!use_fused && (found_gps || this->lc_distance_first_))
+        {
+            // GPS (non-RTK) only proposes the candidate; clouds from graph poses so the history
+            // submap is not smeared by per-keyframe GPS noise
+            cur_pose_snap = graph_pose(loop_cur);
+            pre_pose_snap = graph_pose(loop_pre);
+        }
+        else if (found_gps)
         {
             // GPS-fused LC: use fused poses for cloud building (not drifted odom)
             cur_pose_snap = this->keyframes_[loop_cur].fused_valid
@@ -1371,7 +1679,9 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
             if (key_near < 0 || key_near >= cloud_size)
                 continue;
             Eigen::Isometry3d pose;
-            if (found_gps && this->keyframes_[key_near].fused_valid)
+            if (!use_fused && (found_gps || this->lc_distance_first_))
+                pose = graph_pose(key_near);
+            else if (found_gps && this->keyframes_[key_near].fused_valid)
                 pose = this->keyframes_[key_near].fused_pose;
             else if (key_near < num_opt)
                 pose = this->gtsamPoseToIsometry(this->optimized_poses_[key_near]);
@@ -1437,27 +1747,120 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
         lc_params.ndt_resolution = static_cast<float>(this->ndt_resolution_);
         lc_params.ndt_num_threads = this->ndt_num_threads_;
 
+        const auto method = c_lio::parseRegistrationMethod(this->lc_registration_method_);
+        Eigen::Matrix4f guess = initial_guess;  // SC++ heading guess (was computed but unused before)
+        // search_2d: the passes may be metres apart in z (odometry drift) -> start from the z offset
+        // of the two graph poses so the fine stage still converges if global registration fails
+        if (this->lc_search_2d_ && !found_sc)
+            guess(2, 3) += static_cast<float>(pre_pose_snap.translation().z() - cur_pose_snap.translation().z());
+
+        // Long loop (large time gap): passes can be metres and tens of degrees apart -> global
+        // registration (FPFH + RANSAC) gives the initial guess; the fine stage + checks below decide.
+        if (this->lc_global_reg_ && std::abs(cur_t_snap - pre_t_snap) >= this->lc_global_min_dt_)
+        {
+            Eigen::Matrix4f Tg = Eigen::Matrix4f::Identity();
+            float gr_inl = 0.f;
+            if (fpfhGlobalRegister(*cur_keyframe_cloud, *prev_keyframe_cloud, this->lc_fpfh_voxel_,
+                                   this->lc_fpfh_normal_r_, this->lc_fpfh_feature_r_, this->lc_ransac_max_corr_,
+                                   this->lc_ransac_inlier_frac_, this->lc_ransac_iters_, Tg, gr_inl))
+            {
+                guess = Tg;
+                RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Global reg %d<->%d: inliers %.2f, shift %.2f m",
+                            loop_cur, loop_pre, gr_inl, Tg.block<3, 1>(0, 3).norm());
+            }
+            else
+            {
+                RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Global reg %d<->%d: no consensus", loop_cur, loop_pre);
+            }
+        }
+
+        // Optional coarse stage: large correspondence distance on a coarse voxel grid, so loops whose
+        // two passes are still several metres apart in the graph (long loops, non-RTK GPS) converge.
+        if (this->lc_coarse_max_corr_ > 0.0)
+        {
+            pcl::PointCloud<PointType>::Ptr src_c(new pcl::PointCloud<PointType>());
+            pcl::PointCloud<PointType>::Ptr tgt_c(new pcl::PointCloud<PointType>());
+            pcl::VoxelGrid<PointType> dsc;
+            const float cv = static_cast<float>(this->lc_coarse_voxel_);
+            dsc.setLeafSize(cv, cv, cv);
+            dsc.setInputCloud(cur_keyframe_cloud);
+            dsc.filter(*src_c);
+            dsc.setInputCloud(prev_keyframe_cloud);
+            dsc.filter(*tgt_c);
+            c_lio::RegistrationParams cp = lc_params;
+            cp.gicp_max_corr_dist = this->lc_coarse_max_corr_;
+            cp.ndt_resolution = std::max(lc_params.ndt_resolution, 2.0f * cv);
+            for (double mc : {this->lc_coarse_max_corr_, 0.5 * this->lc_coarse_max_corr_})
+            {
+                cp.gicp_max_corr_dist = mc;
+                c_lio::RegistrationEngine coarse;
+                coarse.init(method, cp, this->get_logger());
+                auto cr = coarse.align(src_c, tgt_c, guess);
+                if (cr.converged)
+                    guess = cr.transformation;
+            }
+        }
+
         c_lio::RegistrationEngine lc_engine;
-        lc_engine.init(c_lio::parseRegistrationMethod(this->lc_registration_method_), lc_params, this->get_logger());
-        lc_engine.setInputSource(cur_keyframe_cloud);
-        lc_engine.setInputTarget(prev_keyframe_cloud);
-        pcl::PointCloud<PointType> aligned;
-        lc_engine.align(aligned);
-        converged = lc_engine.hasConverged();
-        fitness_score = lc_engine.getFitnessScore(1.0);
-        final_T = lc_engine.getFinalTransformation();
+        lc_engine.init(method, lc_params, this->get_logger());
+        auto res = lc_engine.align(cur_keyframe_cloud, prev_keyframe_cloud, guess);
+        converged = res.converged;
+        fitness_score = res.fitness;
+        final_T = res.transformation;
     }
 
-    if (!converged || fitness_score > this->history_keyframe_fitness_score_)
+    const double t_dt = std::abs(cur_t_snap - pre_t_snap);
+    const char *src_name = found_gps ? "GPS" : (found_distance ? "distance" : "SC++");
+    // displacement of the current keyframe position (the translation part of final_T alone also contains
+    // the lever arm of a rotation about the world origin)
+    const Eigen::Vector3f p_cur = cur_pose_snap.translation().cast<float>();
+    const Eigen::Vector3f corr_vec = (final_T.block<3, 3>(0, 0) * p_cur + final_T.block<3, 1>(0, 3)) - p_cur;
+    const double corr_norm = corr_vec.norm();
+    const double corr_rot_deg =
+        Eigen::AngleAxisf(Eigen::Matrix3f(final_T.block<3, 3>(0, 0))).angle() * 180.0 / M_PI;
+    std::string reject_why;
+    if (!converged)
+        reject_why = "not converged";
+    else if (fitness_score > this->history_keyframe_fitness_score_)
+        reject_why = "fitness";
+    else if (this->lc_max_rot_correction_deg_ > 0.0 && corr_rot_deg > this->lc_max_rot_correction_deg_)
+        reject_why = "rotation too large";
+    else if (this->lc_max_correction_z_ > 0.0 &&
+             (corr_vec.head<2>().norm() > this->lc_max_correction_ || std::abs(corr_vec.z()) > this->lc_max_correction_z_))
+        reject_why = "correction too large";
+    else if (this->lc_max_correction_z_ <= 0.0 && this->lc_max_correction_ > 0.0 && corr_norm > this->lc_max_correction_)
+        reject_why = "correction too large";
+    else if (this->lc_min_inlier_ratio_ > 0.0)
+    {
+        // Overlap check: fitness only averages matched points, so a small overlap can look "good"
+        pcl::PointCloud<PointType> src_al;
+        pcl::transformPointCloud(*cur_keyframe_cloud, src_al, final_T);
+        pcl::KdTreeFLANN<PointType> kd;
+        kd.setInputCloud(prev_keyframe_cloud);
+        std::vector<int> idx(1);
+        std::vector<float> d2(1);
+        size_t inl = 0;
+        const float th2 = static_cast<float>(this->lc_inlier_dist_ * this->lc_inlier_dist_);
+        for (const auto &p : src_al.points)
+            if (kd.nearestKSearch(p, 1, idx, d2) > 0 && d2[0] < th2)
+                ++inl;
+        const double ratio = src_al.empty() ? 0.0 : static_cast<double>(inl) / src_al.size();
+        if (ratio < this->lc_min_inlier_ratio_)
+            reject_why = "inlier ratio " + std::to_string(ratio).substr(0, 4);
+    }
+    if (!reject_why.empty())
     {
         this->lc_rejected_count_++;
-        if (this->debug_)
+        if (this->debug_ || t_dt > 120.0)
         {
-            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Loop REJECTED: %d<->%d fitness=%.4f (thresh=%.2f)",
-                        loop_cur, loop_pre, fitness_score, this->history_keyframe_fitness_score_);
+            RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Loop REJECTED (%s, %s, dt=%.0fs): %d<->%d fitness=%.4f corr=%.2fm rot=%.1fdeg (thresh=%.2f)",
+                        src_name, reject_why.c_str(), t_dt, loop_cur, loop_pre, fitness_score, corr_norm, corr_rot_deg,
+                        this->history_keyframe_fitness_score_);
         }
         return;
     }
+    RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Loop source=%s dt=%.0fs corr=%.2fm (dz %.2f) rot=%.1fdeg", src_name, t_dt,
+                corr_norm, corr_vec.z(), corr_rot_deg);
 
     RCLCPP_INFO(this->get_logger(), "[lio_sam_opt] Loop CONFIRMED: %d<->%d fitness=%.4f",
                 loop_cur, loop_pre, fitness_score);
@@ -1484,11 +1887,18 @@ void c_lio::LioSamMapOptimizationNode::performLoopClosure()
 
     // ICP fitness is mean squared point distance — not a good variance directly.
     float noise_score = static_cast<float>(fitness_score) * static_cast<float>(this->loop_noise_multiplier_);
+    noise_score = std::max(noise_score, static_cast<float>(this->loop_noise_min_variance_));
     float noise_rot = noise_score;
     float noise_trans = noise_score;
     gtsam::Vector6 noise_vec;
     noise_vec << noise_rot, noise_rot, noise_rot, noise_trans, noise_trans, noise_trans;
-    auto constraint_noise = gtsam::noiseModel::Diagonal::Variances(noise_vec);
+    gtsam::SharedNoiseModel constraint_noise = gtsam::noiseModel::Diagonal::Variances(noise_vec);
+    if (this->loop_robust_kernel_ == "cauchy")
+        constraint_noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Cauchy::Create(this->loop_robust_param_), constraint_noise);
+    else if (this->loop_robust_kernel_ == "huber")
+        constraint_noise = gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Huber::Create(this->loop_robust_param_), constraint_noise);
 
     // Brief lock: queue the constraint
     {
@@ -1674,6 +2084,7 @@ void c_lio::LioSamMapOptimizationNode::saveGraphMaps(const std::string &save_dir
     struct KfSnap
     {
         Eigen::Isometry3d pose;
+        double stamp;
         pcl::PointCloud<PointType>::Ptr cloud_local;
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     };
@@ -1694,6 +2105,7 @@ void c_lio::LioSamMapOptimizationNode::saveGraphMaps(const std::string &save_dir
             kf_snap[i].pose = (i < num_opt)
                                   ? this->gtsamPoseToIsometry(this->optimized_poses_[i])
                                   : this->keyframes_[i].pose;
+            kf_snap[i].stamp = this->keyframes_[i].timestamp.seconds();
             kf_snap[i].cloud_local = this->keyframes_[i].cloud_local;
         }
     }
@@ -1752,6 +2164,17 @@ void c_lio::LioSamMapOptimizationNode::saveGraphMaps(const std::string &save_dir
     else
     {
         RCLCPP_ERROR(this->get_logger(), "[lio_sam_opt] FAILED to save: %s", corr_file.c_str());
+    }
+
+    // Optimized keyframe trajectory (TUM: t x y z qx qy qz qw), e.g. for evo
+    std::string traj_file = save_dir + "/" + stem + "_corrected_poses.txt";
+    std::ofstream traj(traj_file, std::ios::trunc);
+    for (const auto &kf : kf_snap)
+    {
+        const Eigen::Quaterniond q(kf.pose.linear());
+        const Eigen::Vector3d t = kf.pose.translation();
+        traj << std::fixed << std::setprecision(6) << kf.stamp << " " << t.x() << " " << t.y() << " " << t.z()
+             << " " << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << "\n";
     }
 }
 
@@ -1867,6 +2290,8 @@ void c_lio::LioSamMapOptimizationNode::saveOnShutdown()
         return;
     if (this->shutdown_saved_.exchange(true))
         return;
+
+    this->logGroundStats();
 
     std::filesystem::path map_fp(this->map_path_);
     std::string save_dir = map_fp.parent_path().string();

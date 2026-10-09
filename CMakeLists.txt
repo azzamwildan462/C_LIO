@@ -46,6 +46,12 @@ add_compile_definitions(G2O_USE_VENDORED_CERES)
 
 # GTSAM (for LIO-SAM-style map optimization)
 find_package(GTSAM REQUIRED QUIET)
+# gtsam_unstable (for GraphFusion's IncrementalFixedLagSmoother — the
+# "graph" odom/fusion/method). Plain ISAM2::marginalizeLeaves() was tried
+# first for the sliding-window and segfaults once a real gtsam::ImuFactor is
+# in the graph (reproduced in a standalone spike before this was adopted);
+# IncrementalFixedLagSmoother handles that marginalization safely internally.
+find_package(GTSAM_UNSTABLE REQUIRED QUIET)
 
 include(FindOpenMP)
 if(OPENMP_FOUND)
@@ -68,12 +74,23 @@ find_package(CUDAToolkit QUIET)
 if(CUDAToolkit_FOUND)
   set(C_LIO_HAS_CUDA ON)
   link_directories(${CUDAToolkit_LIBRARY_DIR})
+  # ndt_cuda_ros2's NormalDistributionsTransformCUDA is only ever explicitly
+  # instantiated (in its own ndt_cuda.cu) for pcl::PointXYZI/pcl::PointXYZ,
+  # but registration_engine.h always uses it as
+  # NormalDistributionsTransformCUDA<PointType, PointType> where
+  # PointType = c_lio::Point (a different, custom point struct) — those
+  # template symbols never exist in ndt_cuda_ros2's compiled output, so
+  # linking always fails with "undefined reference" whenever ndt_cuda_ros2
+  # happens to be found. registration/method is never set to "ndt_cuda" in
+  # this repo's own cfg anyway (registration_engine.cc already falls back to
+  # NDT gracefully when C_LIO_HAS_NDT_CUDA is off), so keep this disabled
+  # until ndt_cuda_ros2 gains a c_lio::Point instantiation (or C_LIO switches
+  # to a plain pcl point type for this path).
+  set(C_LIO_HAS_NDT_CUDA OFF)
   if(ndt_cuda_ros2_FOUND)
-    set(C_LIO_HAS_NDT_CUDA ON)
-    add_compile_definitions(C_LIO_HAS_NDT_CUDA=1)
-    message(STATUS "C_LIO CUDA: ON (native + NDT_CUDA method)")
+    message(STATUS "C_LIO CUDA: ON (native only — ndt_cuda_ros2 found but disabled: "
+                   "PointType mismatch, see CMakeLists.txt comment)")
   else()
-    set(C_LIO_HAS_NDT_CUDA OFF)
     message(STATUS "C_LIO CUDA: ON (native only — ndt_cuda_ros2 missing; NDT_CUDA method unavailable)")
   endif()
 else()
@@ -195,6 +212,7 @@ add_library(c_lio_odom_component SHARED
   src/c_lio/algorithms/robust_icp.cc
   src/c_lio/algorithms/voxel_hash_map.cc
   src/c_lio/algorithms/error_state_ekf.cc
+  src/c_lio/algorithms/graph_fusion.cc
   src/c_lio/algorithms/classic_mode_kf.cc
 )
 target_compile_options(c_lio_odom_component PRIVATE ${OpenMP_FLAGS})
@@ -203,7 +221,7 @@ if(C_LIO_HAS_CUDA)
   set(_odom_link_libs
     ${PCL_LIBRARIES} ${OpenMP_LIBS} Threads::Threads nano_gicp c_lio_cuda ${cpp_typesupport_target}
     g2o::core g2o::types_slam3d g2o::solver_eigen
-    gtsam
+    gtsam gtsam_unstable
     ${GeographicLib_LIBRARIES}
   )
   set(_odom_ament_deps
@@ -219,7 +237,7 @@ else()
   target_link_libraries(c_lio_odom_component
     ${PCL_LIBRARIES} ${OpenMP_LIBS} Threads::Threads nano_gicp ${cpp_typesupport_target}
     g2o::core g2o::types_slam3d g2o::solver_eigen
-    gtsam
+    gtsam gtsam_unstable
     ${GeographicLib_LIBRARIES}
   )
   ament_target_dependencies(c_lio_odom_component
@@ -231,6 +249,7 @@ rclcpp_components_register_nodes(c_lio_odom_component "c_lio::OdomNode")
 # LIO-SAM Map Optimization Component (GTSAM iSAM2)
 add_library(c_lio_lio_sam_map_opt_component SHARED
   src/c_lio/mapping/lio_sam_map_optimization.cc
+  src/c_lio/mapping/lio_sam_ground.cc
   src/c_lio/engines/registration_engine.cc
   src/c_lio/engines/appearance_engine.cc
   src/c_lio/algorithms/robust_icp.cc
@@ -264,6 +283,16 @@ else()
 endif()
 rclcpp_components_register_nodes(c_lio_lio_sam_map_opt_component "c_lio::LioSamMapOptimizationNode")
 
+# BIEVR-LIO -> lio_sam_opt keyframe adapter
+add_library(c_lio_bievr_adapter_component SHARED
+  src/c_lio/bievr/bievr_keyframe_adapter.cc
+)
+target_link_libraries(c_lio_bievr_adapter_component ${PCL_LIBRARIES} ${cpp_typesupport_target})
+ament_target_dependencies(c_lio_bievr_adapter_component
+  rclcpp rclcpp_components pcl_conversions nav_msgs sensor_msgs
+)
+rclcpp_components_register_nodes(c_lio_bievr_adapter_component "c_lio::BievrKeyframeAdapter")
+
 # ---- Standalone Executables (backward compatibility) ----
 
 add_executable(c_lio_odom_node src/c_lio/odom/odom_node.cc)
@@ -285,7 +314,7 @@ endif()
 ament_export_dependencies(rclcpp rclcpp_components std_msgs sensor_msgs geometry_msgs pcl_ros)
 ament_package()
 
-set(_install_lib_targets c_lio_odom_component c_lio_lio_sam_map_opt_component)
+set(_install_lib_targets c_lio_odom_component c_lio_lio_sam_map_opt_component c_lio_bievr_adapter_component)
 if(C_LIO_HAS_CUDA)
   list(APPEND _install_lib_targets c_lio_cuda)
 endif()
@@ -318,6 +347,15 @@ install(DIRECTORY cfg launch
 install(PROGRAMS
   scripts/flexcloud/validate_flexcloud_export.py
   scripts/flexcloud/run_georeferencing_test.sh
+  scripts/flexcloud/sanitize_flexcloud_export.py
+  scripts/flexcloud/compute_rotation.py
+  scripts/flexcloud/build_pcd_tools.sh
+  scripts/flexcloud/rotate_and_uncompress.sh
+  DESTINATION share/${PROJECT_NAME}/scripts/flexcloud
+)
+install(FILES
+  scripts/flexcloud/pcd_rotate.cpp
+  scripts/flexcloud/pcd_uncompress.cpp
   DESTINATION share/${PROJECT_NAME}/scripts/flexcloud
 )
 

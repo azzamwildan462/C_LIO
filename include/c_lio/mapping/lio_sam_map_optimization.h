@@ -54,6 +54,11 @@
 #include <gtsam/slam/PriorFactor.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/navigation/GPSFactor.h>
+#include <gtsam/navigation/AttitudeFactor.h>
+#include <sensor_msgs/msg/imu.hpp>
+#include <deque>
+#include <gtsam/geometry/OrientedPlane3.h>
+#include <gtsam/slam/OrientedPlane3Factor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/ISAM2.h>
@@ -110,8 +115,55 @@ private:
     int from_idx;
     int to_idx;
     gtsam::Pose3 relative_pose;
-    gtsam::noiseModel::Diagonal::shared_ptr noise;
+    gtsam::SharedNoiseModel noise;
   };
+
+  // --- Ground plane (piecewise, AGPC-style) ---
+  // A segment is a stretch of coplanar ground. Its anchor keyframe's plane measurement
+  // is predicted into every later keyframe of the segment (relative factor between
+  // X(anchor) and X(i)), so no world-frame plane variable is needed.
+  struct GroundSegment
+  {
+    int id;
+    int anchor_idx;                    // keyframe index of the anchor
+    Eigen::Isometry3d anchor_odom = Eigen::Isometry3d::Identity(); // odom pose of the anchor
+    gtsam::OrientedPlane3 anchor_meas; // plane measured at the anchor (anchor body frame)
+    int num_obs = 0;
+  };
+  // Detect a near-horizontal ground plane in the keyframe body cloud.
+  // Returns false if no reliable plane was found. Plane is in body frame, normal pointing up.
+  bool detectGroundPlane(const Keyframe &kf, gtsam::OrientedPlane3 &plane_body, int &num_inliers);
+  // Associate the measurement to the active segment (or start one) and add the factor.
+  // Must be called with keyframes_mtx_ held, after X(idx) has been inserted.
+  void addGroundFactor(int idx, const Keyframe &kf, const gtsam::OrientedPlane3 &plane_body);
+  void publishGroundMarkers();
+  // Summary of the ground measurements' disagreement with odometry (printed on shutdown)
+  void logGroundStats();
+  // Add a non-odometry factor to the pending graph and remember it so an iSAM2
+  // rebuild (after a GTSAM exception) does not silently drop it.
+  void addExtraFactor(const gtsam::NonlinearFactor::shared_ptr &factor);
+
+  // ---- Gravity (attitude) factor: roll/pitch of each keyframe from the IMU specific force ----
+  void callbackImu(const sensor_msgs::msg::Imu::SharedPtr msg);
+  void addGravityFactors(int new_idx, double new_t); // caller holds keyframes_mtx_
+  bool gravity_enabled_ = false;
+  std::string gravity_imu_topic_;
+  double gravity_window_ = 1.0;       // s, +- around the keyframe
+  double gravity_sigma_deg_ = 3.0;    // per-axis sigma of the up direction
+  double gravity_huber_k_ = 1.345;
+  double gravity_max_dev_ = 0.1;      // reject if |mean f| deviates more than this fraction from g
+  Eigen::Matrix3d gravity_R_body_imu_ = Eigen::Matrix3d::Identity();
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+  rclcpp::CallbackGroup::SharedPtr imu_cb_group_;
+  std::mutex grav_mtx_;
+  std::deque<std::pair<double, Eigen::Vector3d>> grav_imu_buf_;
+  std::deque<std::pair<double, Eigen::Quaterniond>> grav_odom_buf_;
+  std::deque<std::pair<int, double>> grav_pending_;
+  double grav_norm_est_ = -1.0;
+  int gravity_factor_count_ = 0;
+  int gravity_reject_count_ = 0;
+  // Rebuild iSAM2 from odometry factors (+ remembered extra factors if with_extra).
+  bool rebuildISAM(bool with_extra);
 
   // --- Parameters ---
   void getParams();
@@ -329,6 +381,38 @@ private:
   double odom_prior_noise_rot_;
   double odom_prior_noise_trans_;
   double loop_noise_multiplier_;
+  gtsam::Vector6 first_prior_variances_; // prior on X(0): rot(r,p,y) then trans(x,y,z)
+  double loop_noise_min_variance_;
+  std::string loop_robust_kernel_; // "none", "huber", "cauchy"
+  double loop_robust_param_;
+
+  // Ground plane constraint
+  bool ground_enabled_;
+  double ground_z_min_, ground_z_max_;   // body-frame z search band before the height is known
+  double ground_z_window_;               // +/- band around the estimated sensor height
+  double ground_sensor_height_;          // <= 0: estimate from the first detections
+  int ground_height_init_count_;
+  double ground_max_range_;
+  double ground_box_x_ = 0.0;   // m, >0: footprint box along heading (with box_y)
+  double ground_box_y_ = 0.0;   // m, sideways
+  double ground_ransac_dist_;
+  int ground_ransac_iters_;
+  int ground_min_inliers_;
+  double ground_max_tilt_deg_;
+  double ground_assoc_angle_deg_;
+  double ground_assoc_dist_;
+  double ground_max_extent_;
+  double ground_noise_normal_;
+  double ground_noise_dist_;
+  std::vector<double> ground_height_samples_;
+  double ground_huber_k_;
+  std::vector<GroundSegment> ground_segments_;  // guarded by keyframes_mtx_
+  int ground_active_ = -1;                       // index into ground_segments_
+  int ground_fail_count_ = 0;
+  int ground_chain_count_ = 0;   // segment-to-segment links (ground/chain_max_dist)
+  std::vector<double> ground_offsets_, ground_angles_; // odom-frame residual vs segment anchor
+  gtsam::NonlinearFactorGraph extra_factors_;     // ground + loop + GPS, for rebuilds
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr ground_marker_pub_;
 
   // GPS
   bool gps_enabled_;
@@ -338,6 +422,15 @@ private:
   bool use_gps_elevation_;
   float gps_min_accuracy_;
   float gps_min_noise_floor_;
+  // Non-RTK GPS robustness (defaults = original behaviour)
+  double gps_warmup_s_ = 0.0;       // s, ignore fixes this long after (re)acquisition (cold start, tunnel exit)
+  double gps_reacq_gap_s_ = 5.0;    // s, gap between valid fixes that counts as a reacquisition
+  double gps_yaw_calib_dist_ = 5.0; // m, displacement used for the ENU->odom yaw calibration
+  std::string gps_robust_kernel_ = "none";
+  double gps_robust_param_ = 1.0;
+  double gps_last_valid_t_ = -1.0;
+  double gps_reacq_t_ = -1.0;
+  int gps_warmup_dropped_ = 0;
   Eigen::Vector3f gps_extrinsic_t_; // baselink2gps translation
   Eigen::Matrix3f gps_extrinsic_R_; // baselink2gps rotation
   // (reserved for future GPS Z offset tracking)
@@ -349,6 +442,28 @@ private:
   int enu_calib_kf_idx_ = -1;
   std::string gps_gating_mode_;
   float gps_lc_search_radius_;
+  // Loop closure for long/large loops with non-RTK GPS (defaults = original behaviour)
+  double gps_lc_min_time_gap_ = -1.0;   // s, GPS candidate must be at least this much older (<0: search_time_diff)
+  bool gps_lc_fused_cloud_ = true;      // true: build LC clouds from GPS-fused poses (RTK); false: graph poses
+  bool lc_distance_first_ = false;      // true: distance -> GPS -> SC++; false: GPS -> distance -> SC++
+  double lc_coarse_max_corr_ = 0.0;     // m, >0: coarse registration stage (large basin) before the fine one
+  double lc_coarse_voxel_ = 1.0;        // m, voxel of the coarse stage
+  double lc_min_inlier_ratio_ = 0.0;    // >0: fraction of source points within lc_inlier_dist_ after alignment
+  double lc_inlier_dist_ = 0.5;         // m
+  double lc_max_correction_z_ = 0.0;   // m, >0: max_correction applies to xy only, z limited by this
+  bool lc_search_2d_ = false;
+  double lc_max_rot_correction_deg_ = 0.0; // deg, >0: reject loops that rotate the keyframe more than this           // distance candidates by horizontal distance (z drift tolerant)
+  double gps_elevation_sigma_ = 0.0;    // m, >0: z sigma of GPS factors (weak altitude anchor)
+  double ground_chain_max_dist_ = 0.0;  // m, >0: link consecutive coplanar ground segments
+  double lc_max_correction_ = 0.0;      // m, >0: reject loop corrections larger than this
+  bool lc_global_reg_ = false;          // FPFH + RANSAC initial guess for long loops
+  double lc_global_min_dt_ = 120.0;     // s, time gap from which global registration is used
+  double lc_fpfh_voxel_ = 0.5;
+  double lc_fpfh_normal_r_ = 1.0;
+  double lc_fpfh_feature_r_ = 2.5;
+  double lc_ransac_max_corr_ = 1.5;
+  double lc_ransac_inlier_frac_ = 0.25;
+  int lc_ransac_iters_ = 50000;
   float fused_drift_rate_;
 
   // Fused pose state (Eagleye-style GPS+odom dead-reckoning)

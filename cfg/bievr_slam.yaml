@@ -1,0 +1,114 @@
+###########################################################
+#          BIEVR-LIO + lio_sam_opt (launch/bievr_slam)     #
+#  Loaded AFTER c_lio.yaml / map.yaml /                    #
+#  lio_sam_map_optimization.yaml, so these values override #
+#  C_LIO's tuning for the BIEVR front-end only.            #
+###########################################################
+
+/**:
+  ros__parameters:
+    # ---- Keyframe adapter (BIEVR odom + registered cloud -> KeyframeStamped) ----
+    adapter/thresh_dist: 1.0      # m, new keyframe after this much translation
+    adapter/thresh_rot_deg: 5.0   # deg, ... or this much rotation (helm: 1 deg -> keyframe tiap gerak kepala, back-end tertinggal)
+    adapter/voxel: 0.1            # m, keyframe cloud downsampling (0 = off)
+    adapter/odom_frame: "odom"    # BIEVR params.yaml map.frame
+
+    # ---- Odometry noise between keyframes (per ~1 m keyframe) ----
+    # C_LIO uses very loose values (0.9 / 9.0). BIEVR odometry is locally accurate,
+    # so keep it tight: loop closures and ground planes then spread corrections
+    # smoothly instead of bending individual edges.
+    odom_noise/rotation: 0.001    # rad^2  (~1.8 deg sigma)
+    odom_noise/translation: 0.01  # m^2    (0.1 m sigma)
+
+    # ---- Loop closure robustness ----
+    loop_noise/min_variance: 0.001   # floor for fitness * multiplier
+    # Huber k=10 (bukan Cauchy 1.0): loop panjang yang SUDAH diverifikasi (global reg + fitness + inlier ratio)
+    # bisa berjarak puluhan meter dari graph saat ditambahkan -> Cauchy membobotnya ~0 (diperlakukan outlier).
+    # Huber: Gaussian sampai 10 sigma, di atasnya tarikan konstan (tidak hilang).
+    loop_noise/robust_kernel: "huber" # "none" | "huber" | "cauchy"
+    loop_noise/robust_param: 10.0
+
+    # ---- Ground plane constraint (piecewise, see lio_sam_ground.cc) ----
+    # Body frame = BIEVR IMU frame, rotated to gravity; ground is at z = -sensor_height.
+    ground/sensor_height: 0.0      # m above ground; 0 = estimate (median of first detections)
+    ground/height_init_count: 10
+    ground/z_min: -3.0             # search band while the height is still unknown
+    ground/z_max: -0.2
+    ground/z_window: 0.4           # +/- band around the estimated height afterwards
+    ground/max_range: 20.0         # m, only use nearby ground
+    # Footprint box (gravity-aligned, yaw = heading of the BIEVR body = IMU frame): only the walking surface.
+    # ee_lidar_1: IMU x = LiDAR -y, IMU y = LiDAR x -> box +-6 m forward/back, +-3 m sideways of the LiDAR
+    # = box_x 3, box_y 6. (Self-crop +-3 m removes the nearest ground, so effectively 3..6 m front/back.)
+    ground/box_x: 3.0
+    ground/box_y: 6.0
+    ground/ransac_dist: 0.1        # m, inlier distance (paper t_dis)
+    ground/ransac_iters: 200
+    ground/min_inliers: 300        # (paper t_a); fewer -> no ground factor for this keyframe
+    ground/max_tilt_deg: 15.0      # reject planes steeper than this
+    # Landmark association: keyframes stay in one ground segment while the measured plane
+    # stays within these bounds; otherwise a new segment starts (ramp, bridge, kerb).
+    ground/assoc_angle_deg: 2.0
+    ground/assoc_dist: 0.15        # m, plane offset at the sensor position
+    ground/max_extent: 30.0        # m, max horizontal distance from the segment anchor keyframe
+    ground/noise_normal: 0.02      # rad sigma of the plane normal measurement
+    ground/noise_dist: 0.05        # m sigma of the plane distance measurement
+    ground/huber_k: 1.345         # Huber kernel on ground factors (0 = plain Gaussian)
+    ground/chain_max_dist: 60.0   # m, hubungkan anchor segmen baru ke anchor sebelumnya bila masih sebidang (z kontinu)
+
+    isam/batch_optimization_interval: 200   # batch LM seluruh graph tiap N keyframe (50 terlalu berat untuk >10k keyframe)
+
+    # ---- Gravity (attitude) factor: roll/pitch tiap keyframe dari IMU (rata-rata +-window, diputar odometry) ----
+    # Mengunci "atas" absolut (tanpa ini GPS z bisa memiringkan segmen, mis. awal bag 22 deg).
+    gravity/enabled: true
+    gravity/imu_topic: "/ee_lidar_1/imu"   # IMU yang sama dengan BIEVR (body BIEVR = frame IMU -> body_imu_rpy 0)
+    gravity/body_imu_rpy: [0.0, 0.0, 0.0]
+    gravity/window: 1.0          # s, +- di sekitar keyframe (helm: meredam gerak kepala / langkah)
+    gravity/sigma_deg: 3.0       # longgar: odometry tetap menentukan detail lokal
+    gravity/huber_k: 1.345
+    gravity/max_dev: 0.1         # tolak jendela dengan |rata-rata f| menyimpang > 10% dari g
+
+    # ---- Prior on the first keyframe ----
+    # C_LIO leaves yaw/xyz free (pi^2 / 1e8) so GPS can move the whole graph. Together with the
+    # tight noises above that makes iSAM2 numerically singular, so anchor the first pose here.
+    # If you enable GPS (gps/enabled: true), set yaw_variance/translation_variance back to large values.
+    first_prior/roll_pitch_variance: 0.0001
+    # GPS aktif (di bawah) -> yaw & posisi pose pertama dilonggarkan supaya graph bisa diputar/digeser ke GPS.
+    # Tidak 1e8/pi^2 penuh (lihat catatan di atas: singular dengan noise odom ketat). Versi tanpa GPS: 0.0001.
+    first_prior/yaw_variance: 10.0
+    first_prior/translation_variance: 100.0
+
+    # ---- GPS (HP / non-RTK, mis. /android/gps/fix sigma ~13 m) ----
+    # Faktor GPS lemah di setiap ~5 m + kandidat loop closure dari posisi GPS-fused (bukan pose drift).
+    # Matikan (gps/enabled: false) + kembalikan first_prior ke 0.0001 untuk bag tanpa GPS.
+    gps/enabled: true
+    gps/min_accuracy: 30.0        # m, buang fix dengan akurasi horizontal lebih buruk (HP: median 13, p95 32)
+    gps/min_noise_floor: 5.0      # m, jangan pernah percaya GPS lebih dari ini
+    gps/gating_mode: "always"     # "covariance" hampir tidak pernah aktif dengan noise odom BIEVR yang ketat
+    # Altitude HP bias +-10-20 m antar waktu -> hanya jangkar lemah (sigma 30 m), supaya drift z odometry
+    # tidak lari puluhan meter (ext2 tanpa elevasi: start loop beda z 41 m). Detail z dari ground + loop.
+    gps/use_elevation: true
+    gps/elevation_sigma: 30.0     # m, sigma z faktor GPS (0 = sama dengan sigma horizontal)
+    gps/lc_search_radius: 20.0
+    gps/warmup_s: 90.0            # s, abaikan fix setelah GPS (re)acquired: cold start + keluar terowongan (fix HP melompat)
+    gps/reacq_gap_s: 5.0          # s, jeda antar fix valid yang dihitung sebagai reacquisition
+    gps/yaw_calib_dist: 50.0      # m, kalibrasi yaw ENU->odom (5 m terlalu pendek untuk GPS HP)
+    gps/robust_kernel: "cauchy"   # fix yang meleset puluhan meter dibobot turun, tidak membengkokkan graph
+    gps/robust_param: 1.0
+    gps/lc_min_time_gap: 60.0     # s, kandidat GPS harus dari lintasan lain (bukan keyframe beberapa detik lalu)
+    gps/lc_fused_cloud: false     # GPS non-RTK: GPS hanya mengusulkan kandidat, cloud dari pose graph
+
+    # ---- Loop closure untuk loop besar (dua lintasan masih beberapa meter terpisah di graph) ----
+    loop_closure/distance_first: true    # jarak di pose graph (sudah ditarik GPS) dulu, GPS cadangan
+    loop_closure/search_radius: 25.0     # m (C_LIO 15): graph setelah faktor GPS bisa masih meleset beberapa m
+    loop_closure/search_2d: true         # kandidat jarak horizontal saja: revisit tetap ketemu walau z sudah drift
+    loop_closure/global_registration: true  # FPFH + RANSAC sebagai tebakan awal untuk loop panjang (rotasi puluhan derajat)
+    loop_closure/global_min_dt: 120.0       # s, jarak waktu kandidat untuk memakai global registration
+    loop_closure/coarse_max_corr: 0.0    # m, tahap GICP kasar (0 = mati; global registration yang dipakai)
+    loop_closure/coarse_voxel: 1.0
+    loop_closure/min_inlier_ratio: 0.3   # >= 30% titik sumber dalam 0.5 m setelah align (tolak overlap kecil)
+    loop_closure/inlier_dist: 0.5
+    loop_closure/max_correction: 30.0    # m, tolak koreksi lebih besar (kemungkinan salah tempat); xy saja jika max_correction_z > 0
+    loop_closure/max_correction_z: 60.0  # m, batas koreksi z terpisah (drift z bisa puluhan m, xy dijaga GPS)
+    loop_closure/max_rot_correction_deg: 25.0  # deg, tolak loop yang memutar keyframe lebih dari ini (salah match FPFH)
+    # icp/transformation_epsilon TETAP default 1e-6: syarat "converged" yang ketat ikut menyaring loop salah
+    # (v10 dengan 1e-3: +48 loop, tapi revisit median 1.5 -> 5.6 m)

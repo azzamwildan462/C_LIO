@@ -29,6 +29,8 @@ c_lio::FusionMethod c_lio::parseFusionMethod(const std::string &s)
     return c_lio::FusionMethod::KF;
   if (s == "ekf" || s == "EKF")
     return c_lio::FusionMethod::EKF;
+  if (s == "graph" || s == "GRAPH")
+    return c_lio::FusionMethod::GRAPH;
   return c_lio::FusionMethod::GEO;
 }
 
@@ -94,6 +96,7 @@ c_lio::OdomNode::OdomNode(const rclcpp::NodeOptions &options)
   if (this->publish_2d_odom_enabled_)
     this->odom_2d_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("odom_2d", 1);
   this->pose_pub = this->create_publisher<geometry_msgs::msg::PoseStamped>("pose", 1);
+  this->scan_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("scan_pose", 100);
   this->path_pub = this->create_publisher<nav_msgs::msg::Path>("path", 1);
   this->kf_pose_pub = this->create_publisher<geometry_msgs::msg::PoseArray>("kf_pose", 1);
   this->kf_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("kf_cloud", 10);
@@ -314,8 +317,12 @@ c_lio::OdomNode::OdomNode(const rclcpp::NodeOptions &options)
   this->geo.first_opt_done = false;
   this->geo.prev_vel = Eigen::Vector3f(0., 0., 0.);
 
-  // Initialize KF covariance
-  if (this->fusion_method_ == c_lio::FusionMethod::KF)
+  // Initialize KF covariance. Also done for GRAPH mode: propagateStateKF()
+  // runs unconditionally alongside graph fusion (see propagateState()) so
+  // updateStateGraph() can fall back to a warm, never-cold-started
+  // updateStateKF() after repeated graph-solver failures — see Phase 5/6
+  // design notes in graph_fusion.h.
+  if (this->fusion_method_ == c_lio::FusionMethod::KF || this->fusion_method_ == c_lio::FusionMethod::GRAPH)
   {
     this->kf_P_.setZero();
     float p_pos = 1.0f, p_vel = 1.0f, p_rot = 0.01f, p_ba = 0.25f, p_bg = 0.01f;
@@ -358,6 +365,25 @@ c_lio::OdomNode::OdomNode(const rclcpp::NodeOptions &options)
     this->gtsam_imu_initialized_ = false;
 
     RCLCPP_INFO(this->get_logger(), "[odom] GTSAM IMU preintegration initialized (gravity=%.2f for GTSAM)", gravity_for_gtsam);
+  }
+
+  // Initialize graph-fusion's OWN raw-IMU preintegration accumulator. Built
+  // whenever fusion_method_==GRAPH regardless of odom/imu/preintegration —
+  // that param only controls the OTHER (state.b-corrected) accumulator above,
+  // used by GEO/KF/EKF. See ImuMeas::lin_accel_raw/ang_vel_raw in odom.h.
+  if (this->fusion_method_ == c_lio::FusionMethod::GRAPH)
+  {
+    auto gparams = boost::make_shared<gtsam::PreintegrationParams>(gtsam::Vector3(0, 0, -this->gravity_));
+    gparams->accelerometerCovariance =
+        this->graph_fusion_params_.sigma_accel * this->graph_fusion_params_.sigma_accel * gtsam::I_3x3;
+    gparams->gyroscopeCovariance =
+        this->graph_fusion_params_.sigma_gyro * this->graph_fusion_params_.sigma_gyro * gtsam::I_3x3;
+    gparams->integrationCovariance = 1e-8 * gtsam::I_3x3;
+    this->graph_imu_params_ = gparams;
+    this->graph_bias_estimate_ = gtsam::imuBias::ConstantBias();
+    this->graph_imu_preintegration_ = boost::make_shared<gtsam::PreintegratedImuMeasurements>(
+        gparams, this->graph_bias_estimate_);
+    RCLCPP_INFO(this->get_logger(), "[odom] Graph-fusion IMU preintegration initialized (gravity=%.2f)", this->gravity_);
   }
 
   pcl::console::setVerbosityLevel(pcl::console::L_ERROR);
@@ -726,6 +752,15 @@ void c_lio::OdomNode::getParams()
   // Keyframe Threshold
   c_lio::declare_param(this, "odom/keyframe/threshD", this->keyframe_thresh_dist_, 0.1);
   c_lio::declare_param(this, "odom/keyframe/threshR", this->keyframe_thresh_rot_, 1.0);
+  // Warm-up grace period: skip keyframe capture for this long after the
+  // first valid scan. Root-caused during a jitter investigation
+  // (2026-09-02): on at least one real bag, the very first scans had ~3x
+  // fewer points than steady-state (LiDAR still spinning up / stabilizing),
+  // so the initial keyframe/submap was built from an unrepresentative sparse
+  // cloud — once density normalized, GICP could never match the new dense
+  // scans against that stale sparse submap again (no other symptom pointed
+  // to this; only comparing first-scan vs steady-state point counts did).
+  c_lio::declare_param(this, "odom/keyframe/warmup_sec", this->keyframe_warmup_sec_, 3.0);
 
   // Submap
   c_lio::declare_param(this, "odom/submap/method", this->submap_method_, std::string("keyframe"));
@@ -1029,6 +1064,21 @@ void c_lio::OdomNode::getParams()
   }
   this->ekf_params_.abias_max = this->geo_abias_max_;
   this->ekf_params_.gbias_max = this->geo_gbias_max_;
+
+  // Graph-based fusion (odom/fusion/method:"graph")
+  c_lio::declare_param(this, "odom/fusion/graph/smoother_lag", this->graph_fusion_params_.smoother_lag, 3.0);
+  c_lio::declare_param(this, "odom/fusion/graph/relinearize_threshold", this->graph_fusion_params_.relinearize_threshold, 0.1);
+  c_lio::declare_param(this, "odom/fusion/graph/relinearize_skip", this->graph_fusion_params_.relinearize_skip, 1);
+  c_lio::declare_param(this, "odom/fusion/graph/prior_precision", this->graph_fusion_params_.prior_precision, 1e3);
+  c_lio::declare_param(this, "odom/fusion/graph/between_precision", this->graph_fusion_params_.between_precision, 1e3);
+  c_lio::declare_param(this, "odom/fusion/graph/sigma_accel", this->graph_fusion_params_.sigma_accel, 0.1);
+  c_lio::declare_param(this, "odom/fusion/graph/sigma_gyro", this->graph_fusion_params_.sigma_gyro, 0.01);
+  c_lio::declare_param(this, "odom/fusion/graph/sigma_accel_bias_rw", this->graph_fusion_params_.sigma_accel_bias_rw, 0.001);
+  c_lio::declare_param(this, "odom/fusion/graph/sigma_gyro_bias_rw", this->graph_fusion_params_.sigma_gyro_bias_rw, 0.0001);
+  c_lio::declare_param(this, "odom/fusion/graph/apply_pose_gate_before_inject", this->graph_fusion_params_.apply_pose_gate_before_inject, true);
+  c_lio::declare_param(this, "odom/fusion/graph/max_consecutive_solver_failures", this->graph_fusion_params_.max_consecutive_solver_failures, 5);
+  this->graph_fusion_params_.abias_max = this->geo_abias_max_;
+  this->graph_fusion_params_.gbias_max = this->geo_gbias_max_;
 
   // Motion model constraint
   {

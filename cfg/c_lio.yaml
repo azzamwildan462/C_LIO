@@ -6,7 +6,7 @@
   ros__parameters:
     version: 2.0.0
     use_sim_time: true
-    adaptive: true
+    adaptive: false
 
     # Debug
     deep_debug/odom: false

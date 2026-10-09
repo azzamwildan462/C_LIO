@@ -14,7 +14,7 @@
 
     # --- Preprocessing ---
     odom/preprocessing/cropBoxFilter/size: 3.0
-    odom/preprocessing/voxelFilter/res: 0.3
+    odom/preprocessing/voxelFilter/res: 0.1
     odom/preprocessing/gpu: true # GPU deskewing + voxel grid filter (requires CUDA)
 
     # Prefilter (noise removal) — applied after deskewing
@@ -48,10 +48,10 @@
     odom/localization/keyframe_window: 100
 
     # GICP
-    odom/gicp/minNumPoints: 50
+    odom/gicp/minNumPoints: 100
     odom/gicp/kCorrespondences: 16
     odom/gicp/maxCorrespondenceDistance: 5.0
-    odom/gicp/maxIterations: 32
+    odom/gicp/maxIterations: 64
     odom/gicp/transformationEpsilon: 0.001
     odom/gicp/rotationEpsilon: 0.001
     odom/gicp/initLambdaFactor: 0.000000001
@@ -66,8 +66,19 @@
     odom/robust_icp/kernel_scale: 0.0 # GM kernel sigma (0 = auto)
 
     # --- Keyframes ---
-    odom/keyframe/threshD: 0.3 # meters
+    odom/keyframe/threshD: 1.0 # meters
     odom/keyframe/threshR: 1.0 # degrees
+    # TEMP: added during jitter investigation (2026-09-02) — skip keyframe
+    # capture for this long after the first processed scan. On one real bag,
+    # the LiDAR's first ~2-4s of scans had far fewer points than steady
+    # state (spin-up?), and the sparse initial keyframe/submap built from
+    # them could never be matched again once density normalized. This value
+    # is NOT well-tuned — 2.0s was too short (still mid-ramp-up), 5.0s was
+    # too long (blocked all further keyframe growth in that same test,
+    # because state.p gets stuck via a separate, still-open gate-lockout
+    # issue — see fusion.yaml's gate/* comments). Needs real tuning against
+    # your own sensor's actual warm-up behavior; 0 disables this check.
+    odom/keyframe/warmup_sec: 3.0
 
     # --- Submap ---
     # method: "keyframe" (KNN + convex/concave hull) | "voxel_hash_map" | "recent_keyframes" | "classic"
@@ -77,7 +88,7 @@
     #   its own timer, fusing odom-delta + frozen-map registration via a
     #   simple KF into cls_odom_filtered — see cfg/classic_mode.yaml. Falls
     #   back to "keyframe" if left configured while map/mode == "mapping".
-    odom/submap/method: "classic"
+    odom/submap/method: "keyframe"
     odom/submap/keyframe/knn: 15
     odom/submap/keyframe/kcv: 15
     odom/submap/keyframe/kcc: 15

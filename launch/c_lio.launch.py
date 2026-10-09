@@ -109,6 +109,7 @@ def generate_launch_description():
                     ('imu', imu_topic),
                     ('odom', 'c_lio/odom_node/odom'),
                     ('pose', 'c_lio/odom_node/pose'),
+                    ('scan_pose', 'c_lio/odom_node/scan_pose'),
                     ('path', 'c_lio/odom_node/path'),
                     ('kf_pose', 'c_lio/odom_node/keyframes'),
                     ('kf_cloud', 'c_lio/odom_node/pointcloud/keyframe'),

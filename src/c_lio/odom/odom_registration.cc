@@ -472,6 +472,26 @@ void c_lio::OdomNode::propagateState()
     this->ekf_.predict(dt, this->imu_meas.lin_accel, this->imu_meas.ang_vel,
                        this->state.q, static_cast<float>(this->gravity_));
   }
+  else if (this->fusion_method_ == c_lio::FusionMethod::GRAPH)
+  {
+    // Keep the KF shadow state warm so updateStateGraph() can fall back to
+    // a never-cold-started updateStateKF() after repeated solver failures.
+    this->propagateStateKF(dt);
+
+    // Accumulate RAW (not state.b-corrected) IMU into graph mode's own
+    // preintegration accumulator — see ImuMeas::lin_accel_raw/ang_vel_raw
+    // and the design notes in graph_fusion.h. Guarded by graph_imu_mtx_
+    // (NOT graph_mtx_, and NOT geo.mtx which this function already holds):
+    // this is a fast pointer-swap+integrate lock, deliberately separate
+    // from graph_mtx_'s (potentially slow) ISAM2 solve so this 98Hz IMU
+    // thread never blocks on that solve.
+    if (this->graph_imu_preintegration_)
+    {
+      std::lock_guard<std::mutex> ilock(this->graph_imu_mtx_);
+      this->graph_imu_preintegration_->integrateMeasurement(
+          this->imu_meas.lin_accel_raw.cast<double>(), this->imu_meas.ang_vel_raw.cast<double>(), dt);
+    }
+  }
 }
 
 void c_lio::OdomNode::updateState()
@@ -483,6 +503,9 @@ void c_lio::OdomNode::updateState()
     break;
   case c_lio::FusionMethod::EKF:
     this->updateStateEKF();
+    break;
+  case c_lio::FusionMethod::GRAPH:
+    this->updateStateGraph();
     break;
   case c_lio::FusionMethod::GEO:
   default:
@@ -684,6 +707,146 @@ void c_lio::OdomNode::updateStateEKF()
   }
 }
 
+void c_lio::OdomNode::updateStateGraph()
+{
+  // --- Fallback: too many consecutive graph-solver failures ---
+  // Hand this scan to the numerically bulletproof KF instead of risking
+  // another bad solve. propagateStateKF() runs unconditionally alongside
+  // graph fusion (see propagateState()), so kf_P_/state are always warm —
+  // this is never a cold start.
+  if (this->graph_fusion_.consecutiveFailures() >= this->graph_fusion_params_.max_consecutive_solver_failures)
+  {
+    RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                          "[odom] graph fusion: %d consecutive solver failures, falling back to KF for this scan",
+                          this->graph_fusion_.consecutiveFailures());
+    this->updateStateKF();
+
+    // Re-anchor the graph window from the KF's now-authoritative state so
+    // graph mode gets a clean restart on the next scan instead of retrying
+    // from whatever bad state caused the failures in the first place.
+    {
+      std::lock_guard<std::mutex> glock(this->graph_mtx_);
+      this->graph_fusion_.resetWindow(this->scan_stamp, this->state.p, this->state.q,
+                                       this->state.v.lin.w, this->state.b.accel, this->state.b.gyro);
+      this->graph_fusion_.clearFailures();
+    }
+    {
+      std::lock_guard<std::mutex> ilock(this->graph_imu_mtx_);
+      this->graph_bias_estimate_ = gtsam::imuBias::ConstantBias(
+          this->state.b.accel.cast<double>(), this->state.b.gyro.cast<double>());
+      if (this->graph_imu_preintegration_)
+        this->graph_imu_preintegration_->resetIntegrationAndSetBias(this->graph_bias_estimate_);
+    }
+    return;
+  }
+
+  // --- Build the GICP-derived absolute pose ---
+  // lidarPose is only written by this same LiDAR-callback thread earlier in
+  // callbackPointCloud() (before updateState() runs), so reading it here
+  // needs no additional locking. Only the ABSOLUTE pose is used (injected as
+  // a Prior in GraphFusion::update()) — deliberately no relative T_rel /
+  // BetweenFactor built from prev_lidarPose_'s own independent raw-GICP
+  // trajectory; see graph_fusion.h's update() doc comment for why that
+  // caused solver oscillation.
+  gtsam::Pose3 lidar_pose_g = c_lio::GraphFusion::toPose3(this->lidarPose.p, this->lidarPose.q);
+  bool gate_passed = this->last_gate_passed_;
+
+  // Diagnostic used during the 2026-09-02 jitter/divergence investigation
+  // (root-caused the early-scan LiDAR-warmup / gate-lockout interaction —
+  // see keyframe_warmup_sec_ and tryAutoResync()). Kept debug_-gated since
+  // it's genuinely useful for diagnosing this class of issue again.
+  if (this->debug_)
+  {
+    float sp;
+    {
+      std::lock_guard<std::mutex> mlock(this->metrics_mtx_);
+      sp = this->metrics.spaciousness.empty() ? -1.0f : this->metrics.spaciousness.back();
+    }
+    Eigen::Vector3f jump = this->prev_lidarPose_.p - this->lidarPose.p;
+    RCLCPP_INFO(this->get_logger(),
+                "[odom] diag: gate=%d converged=%d fitness=%.4f spac=%.3f jump=%.4f cur_pts=%zu submap_pts=%zu p=[%.3f,%.3f,%.3f]",
+                (int)gate_passed, (int)this->gicp_hasConverged.load(), this->last_fitness_, sp, jump.norm(),
+                this->current_scan ? this->current_scan->points.size() : (size_t)0,
+                this->submap_cloud ? this->submap_cloud->size() : (size_t)0,
+                this->lidarPose.p[0], this->lidarPose.p[1], this->lidarPose.p[2]);
+  }
+
+  // --- Snapshot-and-swap the raw-IMU accumulator ---
+  // Guarded by the FAST graph_imu_mtx_ (a pointer swap + object construction,
+  // never an ISAM2 solve) so the 98Hz IMU thread's integrateMeasurement()
+  // call in propagateState() is never blocked by the slow ISAM2 solve below.
+  boost::shared_ptr<gtsam::PreintegratedImuMeasurements> preint_snapshot;
+  {
+    std::lock_guard<std::mutex> ilock(this->graph_imu_mtx_);
+    preint_snapshot = this->graph_imu_preintegration_;
+    this->graph_imu_preintegration_ = boost::make_shared<gtsam::PreintegratedImuMeasurements>(
+        this->graph_imu_params_, this->graph_bias_estimate_);
+  }
+
+  // --- Expensive part: runs under graph_mtx_ only, NEVER together with
+  // geo.mtx --- a variable-latency ISAM2 update must not stall
+  // propagateState()'s geo.mtx-protected 98Hz critical section.
+  Eigen::Vector3f out_p, out_v, out_ab, out_gb;
+  Eigen::Quaternionf out_q;
+  bool ok;
+  {
+    std::lock_guard<std::mutex> glock(this->graph_mtx_);
+    ok = this->graph_fusion_.update(preint_snapshot, this->scan_stamp, lidar_pose_g, gate_passed,
+                                    out_p, out_q, out_v, out_ab, out_gb);
+  }
+
+  // Seed the NEXT swap's fresh accumulator with whatever bias is now
+  // authoritative (the just-solved one on success; state.b — which
+  // GraphFusion::update() has already re-anchored the window from
+  // internally on failure — otherwise).
+  {
+    std::lock_guard<std::mutex> ilock(this->graph_imu_mtx_);
+    this->graph_bias_estimate_ = ok
+        ? gtsam::imuBias::ConstantBias(out_ab.cast<double>(), out_gb.cast<double>())
+        : gtsam::imuBias::ConstantBias(this->state.b.accel.cast<double>(), this->state.b.gyro.cast<double>());
+  }
+
+  if (!ok)
+  {
+    // state.p/q/v already hold the latest IMU-propagated prediction —
+    // propagateState() updates them unconditionally every IMU tick
+    // regardless of fusion method — so there is nothing to write back here.
+    // Just keep geo.prev_* in sync, matching every sibling updateStateXXX().
+    std::lock_guard<std::mutex> lock(this->geo.mtx);
+    this->geo.prev_p = this->state.p;
+    this->geo.prev_q = this->state.q;
+    this->geo.prev_vel = this->state.v.lin.w;
+    if (this->debug_)
+      RCLCPP_WARN(this->get_logger(),
+                  "[odom] updateStateGraph: solve failed (consecutive=%d), window reset — using IMU-propagated state",
+                  this->graph_fusion_.consecutiveFailures());
+    return;
+  }
+
+  // --- Brief critical section: only the final state write-back ---
+  {
+    std::lock_guard<std::mutex> lock(this->geo.mtx);
+    this->state.p = out_p;
+    this->state.q = out_q;
+    this->state.v.lin.w = out_v;
+    this->state.v.lin.b = this->state.q.toRotationMatrix().inverse() * this->state.v.lin.w;
+    this->state.b.accel = out_ab;
+    this->state.b.gyro = out_gb;
+
+    this->geo.prev_p = this->state.p;
+    this->geo.prev_q = this->state.q;
+    this->geo.prev_vel = this->state.v.lin.w;
+  }
+
+  if (this->debug_)
+  {
+    RCLCPP_INFO(this->get_logger(),
+                "[odom] updateStateGraph: gate=%d live_nodes=%d p=[%.3f,%.3f,%.3f]",
+                (int)gate_passed, this->graph_fusion_.liveNodeCount(),
+                this->state.p[0], this->state.p[1], this->state.p[2]);
+  }
+}
+
 void c_lio::OdomNode::propagateStateKF(double dt)
 {
   // Linear covariance propagation (called inside propagateState which holds geo.mtx)
@@ -804,6 +967,73 @@ bool c_lio::OdomNode::evaluatePoseGate()
     return false;
   }
 
+  return true;
+}
+
+// Called only after consecutive_gate_rejects_ >= gate_max_consecutive_rejects_
+// (see the gate-reject branch in callbackPointCloud()). Distinguishes two
+// very different situations that both look like "the gate keeps rejecting":
+//   (a) GICP itself is genuinely unreliable right now (degenerate geometry,
+//       registration failures) — do NOT resync, keep riding IMU-only.
+//   (b) GICP has actually been fine/self-consistent for several scans in a
+//       row, but state.p/q drifted past the gate threshold at some earlier
+//       point and now every new (correct) GICP reading gets rejected against
+//       that stale reference forever, with no way back — this is the actual
+//       failure mode this function exists to break out of.
+// Distinguishes the two using only the ALREADY-REJECTED raw GICP poses
+// buffered in reject_history_p_: if they're mutually consistent (small
+// pairwise deltas) and fitness is acceptable, GICP is the one to trust.
+bool c_lio::OdomNode::tryAutoResync()
+{
+  if (this->reject_history_p_.size() < 3)
+    return false;
+
+  float max_delta = 0.0f;
+  for (size_t i = 1; i < this->reject_history_p_.size(); i++)
+  {
+    float d = (this->reject_history_p_[i] - this->reject_history_p_[i - 1]).norm();
+    max_delta = std::max(max_delta, d);
+  }
+  // GICP itself is also jumping around — don't trust it either, stay on IMU.
+  if (max_delta > this->gate_max_translation_)
+    return false;
+
+  if (!std::isfinite(this->last_fitness_) || this->last_fitness_ > this->gate_fitness_threshold_)
+    return false;
+
+  Eigen::Vector3f resync_p = this->reject_history_p_.back();
+  Eigen::Quaternionf resync_q = this->lidarPose.q; // not yet overwritten at the call site
+
+  RCLCPP_WARN(this->get_logger(),
+              "[odom] Auto-resync: %d consecutive gate rejects but GICP self-consistent "
+              "(max_delta=%.3fm, fitness=%.4f) — state.p was likely the stale one; "
+              "snapping state to GICP at [%.3f,%.3f,%.3f]",
+              this->consecutive_gate_rejects_, max_delta, this->last_fitness_,
+              resync_p[0], resync_p[1], resync_p[2]);
+
+  {
+    std::lock_guard<std::mutex> lock(this->geo.mtx);
+    this->state.p = resync_p;
+    this->state.q = resync_q;
+    this->state.v.lin.w.setZero();
+    this->state.v.lin.b.setZero();
+    this->geo.prev_p = this->state.p;
+    this->geo.prev_q = this->state.q;
+    this->geo.prev_vel = this->state.v.lin.w;
+  }
+
+  // Re-anchor graph-fusion's window so it doesn't fight the sudden pose jump
+  // on the next update (KF/EKF need no special reset: the next innovation
+  // will now be ~zero since state already matches GICP).
+  if (this->fusion_method_ == c_lio::FusionMethod::GRAPH)
+  {
+    std::lock_guard<std::mutex> glock(this->graph_mtx_);
+    this->graph_fusion_.resetWindow(this->scan_stamp, resync_p, resync_q, Eigen::Vector3f::Zero(),
+                                    this->state.b.accel, this->state.b.gyro);
+    this->graph_fusion_.clearFailures();
+  }
+
+  this->reject_history_p_.clear();
   return true;
 }
 

@@ -228,6 +228,47 @@ void c_lio::OdomNode::updateKeyframes()
     newKeyframe = true;
   }
 
+  // Warm-up grace period: skip keyframe capture for a short window after the
+  // first PROCESSED scan (not first_scan_stamp, which is set from the very
+  // first raw message and is already stale by ~the IMU calibration duration
+  // once updateKeyframes() first runs — see keyframe_warmup_ref_stamp_).
+  // Root-caused during a jitter investigation (2026-09-02): a real bag had
+  // ~3x fewer points/scan in the first ~2s than steady-state (presumably
+  // LiDAR spin-up); the initial keyframe/submap this->initializeInputTarget()
+  // seeds from that first scan can still be sparse, but this at least stops
+  // MORE sparse keyframes from being added on top of it before density
+  // normalizes.
+  if (this->keyframe_warmup_ref_stamp_ <= 0.0)
+    this->keyframe_warmup_ref_stamp_ = this->scan_stamp;
+
+  if (newKeyframe && (this->scan_stamp - this->keyframe_warmup_ref_stamp_) < this->keyframe_warmup_sec_)
+  {
+    newKeyframe = false;
+    if (this->debug_)
+      RCLCPP_WARN(this->get_logger(), "[odom] Skipping keyframe insertion — within %.1fs warm-up window",
+                  this->keyframe_warmup_sec_);
+  }
+
+  // Never insert a keyframe from a pose the fusion gate didn't trust this
+  // scan (IMU-only fallback / not-yet-resynced state.p can be stale or
+  // actively diverging — see tryAutoResync()). Inserting one anyway bakes a
+  // scan into the map at a potentially wrong location, permanently
+  // corrupting future registrations against it — this was flagged as a real
+  // gap during a jitter investigation (2026-09-02): the fusion layer can be
+  // made arbitrarily robust and this would still poison the map underneath
+  // it. Skipping means only that: this specific keyframe slot gets filled a
+  // bit later, once a trusted pose comes along; no bookkeeping elsewhere is
+  // guarded on keyframes actually growing every scan.
+  if (newKeyframe && !this->last_gate_passed_)
+  {
+    newKeyframe = false;
+    if (this->debug_)
+      RCLCPP_WARN(this->get_logger(),
+                  "[odom] Skipping keyframe insertion at dd=%.3fm — gate not passed this scan, "
+                  "avoiding map corruption from an untrusted pose",
+                  dd);
+  }
+
   if (newKeyframe)
   {
 

@@ -17,7 +17,7 @@
     odom/imu/approximateGravity: true
     odom/imu/calibration/gyro: true
     odom/imu/calibration/accel: true
-    odom/imu/calibration/time: 6.0
+    odom/imu/calibration/time: 3.0
     odom/imu/bufferSize: 5000
     odom/imu/differential_orientation: false # true = derive angular_velocity from orientation delta (for INS with fused orientation), jangan true belum saya uji
     odom/imu/preintegration: "gtsam" # "simple" = manual dead reckoning, "gtsam" = GTSAM PreintegratedImuMeasurements
@@ -30,17 +30,49 @@
     pointcloud/deskew: true
     pointcloud/voxelize: true
 
+    # # --- Extrinsics (all RPY in degrees) ---
+    # # extrinsics/baselink2imu/t: [0.990, -0.035, 1.230]
+    # # extrinsics/baselink2imu/rpy: [0.415, -0.414, 1.369]
+    # extrinsics/baselink2imu/t: [0.0, 0.0, 0.0]
+    # extrinsics/baselink2imu/rpy: [1.3230, 7.1091, 180.0]
+
+    # extrinsics/baselink2lidar/t: [0.00, 0.00, 0.00]
+    # extrinsics/baselink2lidar/rpy: [0.0, 0.00, 0.0]
+
+    # extrinsics/baselink2gps/t: [0.00, 0.0, 0.00] # same as IMU (Applanix POS LVX)
+    # extrinsics/baselink2gps/rpy: [0.0, 0.0, -7.0] # ENU→odom yaw auto-calibrated at startup
+
+    # extrinsics/baselink2odom/t: [0.0, 0.0, 0.0]
+    # extrinsics/baselink2odom/rpy: [0.0, 0.0, 0.0]
+
+
+
     # --- Extrinsics (all RPY in degrees) ---
     # extrinsics/baselink2imu/t: [0.990, -0.035, 1.230]
     # extrinsics/baselink2imu/rpy: [0.415, -0.414, 1.369]
-    extrinsics/baselink2imu/t: [0.0, 0.0, 0.0]
-    extrinsics/baselink2imu/rpy: [0.0, 0.00, 1.57]
+    # LAMA
+    # extrinsics/baselink2imu/t:   [-0.017366,  0.019312,  0.001578]
+    # extrinsics/baselink2imu/rpy: [179.971532,  -0.263606, -90.372156]
 
-    extrinsics/baselink2lidar/t: [1.33, 0.00, 1.470]
-    extrinsics/baselink2lidar/rpy: [0.0, 0.0698132, 0.0]
+    # BARU
+    extrinsics/baselink2imu/t:   [-0.000744, -0.014188, -0.000689]
+    extrinsics/baselink2imu/rpy: [179.820142,   0.283543, -89.672637]
+    # extrinsics/baselink2imu/t:   [0.0, 0.0, 0.0]
+    # extrinsics/baselink2imu/rpy: [0.0, 0.0, 180.0]   # top_lidar + imu_link (hibikino_private_kanan): yaw 180 dari gyro
+
+    # baselink -> lidar
+    # ── Opsi A: /merged/pointcloud (sudah di base_link) -> identity
+    # extrinsics/baselink2lidar/t:   [0.0, 0.0, 0.0]
+    # extrinsics/baselink2lidar/rpy: [0.0, 0.0, 0.0]
+
+    # lidar1
+    extrinsics/baselink2lidar/t:   [0.0, 0.0, 0.0]
+    extrinsics/baselink2lidar/rpy: [0.0, 0.0, 0.0]
+
+
 
     extrinsics/baselink2gps/t: [0.00, 0.0, 0.00] # same as IMU (Applanix POS LVX)
-    extrinsics/baselink2gps/rpy: [0.0, 0.0, 0.0] # ENU→odom yaw auto-calibrated at startup
+    extrinsics/baselink2gps/rpy: [0.0, 0.0, -7.0] # ENU→odom yaw auto-calibrated at startup
 
     extrinsics/baselink2odom/t: [0.0, 0.0, 0.0]
     extrinsics/baselink2odom/rpy: [0.0, 0.0, 0.0]
@@ -51,3 +83,18 @@
     odom/external_odom/enabled: false
     odom/external_odom/topic: "/applanix/lvx_client/twist"
     odom/external_odom/odom2meter: [1.0, 1.0, 1.0]
+
+#     clock:
+#   sec: 1791278638
+#   nanosec: 450424462
+
+
+#     sec: 1791277286
+#   nanosec: 921445100
+# ---
+
+
+#   clock:
+  # sec: 1791277361
+  # nanosec: 319260471
+# ---

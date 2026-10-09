@@ -15,8 +15,12 @@
     odom/geo/gbias_max: 0.5
 
     # --- Fusion strategy ---
-    # "geo" (geometric observer), "kf" (Kalman filter), "ekf" (error-state EKF)
-    odom/fusion/method: "kf"
+    # "geo" (geometric observer), "kf" (Kalman filter), "ekf" (error-state EKF),
+    # "graph" (semi-tightly-coupled GTSAM sliding-window fusion — GICP output
+    # injected as Between+Prior factors alongside a real ImuFactor into a
+    # fixed-lag window, jointly solved via ISAM2, instead of a hand-tuned
+    # KF/EKF gain; see include/c_lio/algorithms/graph_fusion.h)
+    odom/fusion/method: "graph"
 
     # --- KF noise parameters (15-state: pos, vel, rot, accel_bias, gyro_bias) ---
     #
@@ -33,12 +37,12 @@
       # lower  → more trust IMU accel → smoother but may drift
       # Y/Z drift? try 1.0-2.0
     odom/fusion/kf/sigma_gyro:
-      0.005 # gyroscope noise std dev (rad/s)
+      0.000001 # gyroscope noise std dev (rad/s)
       # higher → less trust IMU gyro → GICP dominates rotation
       # lower  → more trust IMU gyro → smooth rotation
-      # rotation jitter? try 0.005
+      # rotation jitter? try 0.000001
     odom/fusion/kf/sigma_accel_bias:
-      0.001 # accel bias random walk (m/s^3)
+      0.0000001 # accel bias random walk (m/s^3)
       # higher → bias adapts faster (responsive but noisy)
       # lower  → bias changes slowly (stable but slow convergence)
     odom/fusion/kf/sigma_gyro_bias:
@@ -63,9 +67,9 @@
 
     # --- EKF noise parameters ---
     odom/fusion/ekf/sigma_accel: 0.1
-    odom/fusion/ekf/sigma_gyro: 0.01
-    odom/fusion/ekf/sigma_accel_bias: 0.001
-    odom/fusion/ekf/sigma_gyro_bias: 0.0001
+    odom/fusion/ekf/sigma_gyro: 0.05
+    odom/fusion/ekf/sigma_accel_bias: 0.1
+    odom/fusion/ekf/sigma_gyro_bias: 0.01
     odom/fusion/ekf/sigma_pos_base: 0.1
     odom/fusion/ekf/sigma_rot_base: 0.02
     odom/fusion/ekf/fitness_weight: 10.0
@@ -75,14 +79,52 @@
     odom/fusion/ekf/max_fitness: 5.0
     odom/fusion/ekf/max_consecutive_rejects: 5
 
+    # --- Graph-fusion parameters (odom/fusion/method: "graph") ---
+    # Sliding-window length: nodes older than this are marginalized out each
+    # scan, bounding solve cost regardless of run duration.
+    odom/fusion/graph/smoother_lag: 3.0
+    odom/fusion/graph/relinearize_threshold: 0.1
+    odom/fusion/graph/relinearize_skip: 1
+    # Precision (1/sigma^2) on the injected GICP-derived PriorFactor — GLIM's
+    # own semi-tightly-coupled CPU variant uses 1e3, treating its
+    # independently-converged scan-matching pose as near-exact. That value
+    # assumes GLIM's own (VGICP-GPU, adaptive-voxel, continuous-deskew)
+    # registration noise floor — c_lio's current plain "gicp" CPU path is
+    # noisier, and 1e3 (sigma~3cm) meant even a single gate-passed but
+    # slightly-bad match got applied almost as a hard snap rather than a
+    # damped nudge, which was enough by itself to kick off a divergence
+    # cascade (see tryAutoResync() notes). Loosened to 100 (sigma~10cm) so
+    # one bad-but-gate-passing match can't dominate the joint solve as hard.
+    # Re-tune once GICP's own noise floor is characterized for your sensor.
+    odom/fusion/graph/prior_precision: 100.0
+    odom/fusion/graph/between_precision: 100.0 # unused (see graph_fusion.h), kept for declare_param compat
+    # ImuFactor process noise (continuous-time spectral densities) and bias
+    # random-walk noise — same units/meaning as the KF's equivalents above.
+    odom/fusion/graph/sigma_accel: 0.1
+    odom/fusion/graph/sigma_gyro: 0.01
+    odom/fusion/graph/sigma_accel_bias_rw: 0.001
+    odom/fusion/graph/sigma_gyro_bias_rw: 0.0001
+    # Reuse odom/fusion/gate/* (below) to decide whether to inject the
+    # GICP-derived factors this scan, or fall back to a pure-IMU predict node.
+    odom/fusion/graph/apply_pose_gate_before_inject: true
+    # After this many consecutive ISAM2 solver failures, fall back to the KF
+    # for one scan and re-anchor the graph window from its state.
+    odom/fusion/graph/max_consecutive_solver_failures: 5
+
     # --- Pose safety gate ---
     # Rejects GICP result if it looks physically implausible
     # When rejected: use IMU-only pose, still update keyframe/submap
     odom/fusion/gate/enabled: false
-    odom/fusion/gate/fitness_threshold: 1.0 # max GICP fitness score (lower = stricter)
+    # TEMP: tightened during jitter investigation (2026-09-02) — typical
+    # good-match fitness on this bag is ~0.01-0.07. First pass (0.15/0.8m)
+    # still let ONE borderline-bad match through (fitness=0.1478, jump=0.50m)
+    # which alone kicked off a full divergence cascade (see graph_fusion.h /
+    # tryAutoResync() notes) — tightened further. Re-tune against your own
+    # real data/environment; these numbers are specific to this bag/sensor.
+    odom/fusion/gate/fitness_threshold: 0.1 # max GICP fitness score (lower = stricter)
     odom/fusion/gate/min_spaciousness: 7.0 # min structure complexity (rejects featureless areas)
-    odom/fusion/gate/max_translation: 5.0 # max position jump per scan (m)
-    odom/fusion/gate/max_rotation_deg: 45.0 # max rotation jump per scan (deg)
+    odom/fusion/gate/max_translation: 0.3 # max position jump per scan (m) — was 5.0, way too loose for 10Hz indoor
+    odom/fusion/gate/max_rotation_deg: 20.0 # max rotation jump per scan (deg) — was 45.0
     odom/fusion/gate/max_consecutive_rejects: 10
 
     # --- Motion model ---

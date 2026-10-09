@@ -18,6 +18,30 @@ itself is built). This tutorial picks up right after step 4 there.
 
 ---
 
+## Fast path: one script
+
+Once you have `poses_keyframes.txt` + `positions_interpolated.txt` (step 1
+below — i.e. `keyframe_interpolation` has been run at least once for this
+export), steps 2-5 collapse into one command:
+
+```bash
+/home/ubuntu/c_lia/src/C_LIO/scripts/flexcloud/rotate_and_uncompress.sh \
+  ~/.ros/flexcloud/georef_out \
+  /path/to/your_map_corrected.pcd \
+  [--yaw-only] [--no-uncompressed]
+```
+
+It computes the rotation, builds the PCD tools if needed, rotates the map,
+and writes an uncompressed copy — producing
+`<map>_rotation_aligned.pcd` and `<map>_rotation_aligned_uncompressed.pcd`
+next to your input map. `--yaw-only` uses just the heading component
+(recommended if `compute_rotation.py` warns about large pitch/roll — see
+step 2 below). The manual step-by-step breakdown below is for when you want
+to inspect/tweak an intermediate result (e.g. hand-edit the rotation matrix,
+or reuse an already-computed one).
+
+---
+
 ## 1. Get the paired trajectory/GNSS points
 
 Run `keyframe_interpolation` (step 2 of the normal pipeline) if you haven't

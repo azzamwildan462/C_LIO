@@ -1,7 +1,7 @@
 /**:
   ros__parameters:
     # ---- Map Correction (master switch for loop closure + GPS factors) ----
-    map_correction: false # false = odometry-only graph (no LC, no GPS correction)
+    map_correction: true # false = odometry-only graph (no LC, no GPS correction)
     debug/print_lio_sam_opt: false # printf dashboard with GPS, fused pose, LC stats
 
     # ---- Loop Closure Detection (LIO-SAM style: distance-based KD-tree) ----
@@ -9,7 +9,7 @@
     loop_closure/search_radius: 15.0 # meters, spatial proximity for LC candidate
     loop_closure/search_time_diff: 10.0 # seconds, min temporal gap to avoid recent frames
     loop_closure/search_num: 25 # +/- keyframes to aggregate for history submap
-    loop_closure/fitness_score_threshold: 0.3
+    loop_closure/fitness_score_threshold: 0.2
     loop_closure/min_keyframe_gap: 25 # min index gap between LC pair
 
     # ---- Scan Context++ (secondary / fallback loop closure) ----
@@ -23,27 +23,37 @@
     # Options: "gicp", "gicp_cuda", "ndt", "ndt_cuda", "robust_icp", "robust_icp_cuda"
     registration_method: "gicp_cuda"
     icp/max_iterations: 100
-    icp/max_correspondence_distance: 30.0 # 2x search_radius
+    icp/max_correspondence_distance: 10.0 # 2x search_radius
     icp/transformation_epsilon: 0.000001
     gicp/k_correspondences: 20
     gicp/rotation_epsilon: 0.01
     ndt/resolution: 3.0
     ndt/num_threads: 4
 
-    voxel_leaf_size: 0.3
+    voxel_leaf_size: 0.1
 
     # ---- GPS ----
-    gps/enabled: true
+    gps/enabled: false
     gps/topic: "/gps/fix"
-    gps/cov_threshold: 2.0 # max GPS covariance to accept
-    gps/pose_cov_threshold: 25.0 # min pose covariance to trigger GPS factor (only used when gating_mode: "covariance")
-    gps/use_elevation: true
-    gps/min_accuracy: 5.0 # max horizontal accuracy (meters)
+    gps/cov_threshold: 0.1 # max GPS covariance to accept
+    gps/pose_cov_threshold: 25.0 # min pose covariance to trigger GPS factor (only used when gating_mode: "covariance").
+                                 # 0.1 (~0.3m std-dev) was unrealistically tight — LIO marginal covariance clears that
+                                 # almost immediately, so the gate was effectively always-open. Restored to code default.
+    gps/use_elevation: false # was true: z-noise is faked from horizontal accuracy (no real vertical-accuracy figure
+                             # exists anywhere in this codebase) — an overconfident z pull can distort roll/pitch/xy
+                             # of neighboring poses too, via the coupled odometry BetweenFactors. Let LIO own z instead.
+    gps/min_accuracy: 0.1 # max horizontal accuracy (meters)
     gps/min_noise_floor: 0.5 # meters, minimum sigma for GPS factor noise (0.1=RTK tight, 0.5=safe, 1.0=conservative)
-    gps/gating_mode: "always" # "always" = add GPS wherever available, "covariance" = original LIO-SAM behavior
+    gps/gating_mode: "covariance" # "always" = add GPS wherever available, "covariance" = original LIO-SAM behavior.
+                                  # NOTE: was "conservative", which matches neither recognized value — the string
+                                  # compare in addGPSFactor() only checks for "covariance", so gating was silently
+                                  # disabled (behaved as "always"), letting GPS override even confident LIO poses.
     gps/lc_search_radius: 20.0 # meters, search radius for GPS-based loop closure detection
     gps/fused_drift_rate: 0.5 # m²/s — fused pose covariance growth rate when GPS lost
-    gps/buffer_margin: 10.0 # seconds, GPS buffer window around predicted KF timestamp
+    gps/buffer_margin: 1.0 # seconds, GPS buffer window around predicted KF timestamp.
+                           # was 10.0 — 10x looser than odom.cc's equivalent (1.0s hard-coded); after any GPS gap
+                           # (e.g. under a bridge) the first reacquired fix could get matched to a keyframe up to
+                           # 10s / tens of meters away in time.
 
     # ---- iSAM2 / Batch ----
     isam/relinearize_threshold: 0.01
@@ -52,13 +62,23 @@
     isam/batch_optimization_interval: 50 # run batch every N keyframes (lower = more accurate but slower)
 
     # ---- Noise model ----
-    odom_noise/rotation: 0.2 # odometry rotation variance (higher = trust odom less)
+    # Ini normal
+    odom_noise/rotation: 0.9 # odometry rotation variance (higher = trust odom less)
     odom_noise/translation: 9.0 # odometry translation variance
     odom_prior_noise/rotation: 1.0 # weak absolute prior for no-GPS poses (rad² variance)
     odom_prior_noise/translation: 100.0 # weak absolute prior for no-GPS poses (m² variance, sigma~10m)
-    correction_gate/max_jump: 5.0 # meters — reject T_map_odom correction if position jumps more than this
+    correction_gate/max_jump: 15.0 # meters — reject T_map_odom correction if position jumps more than this
     correction_gate/max_rotation_deg: 30.0 # degrees — reject if rotation jumps more than this
     loop_noise/multiplier: 0.01 # loop closure noise = fitness * this (lower = trust LC more)
+
+    # INi kalau mau georef tapi gps nya jelek, biar ga narik ke gps
+    # odom_noise/rotation: 0.01 # odometry rotation variance (higher = trust odom less)
+    # odom_noise/translation: 0.01 # odometry translation variance
+    # odom_prior_noise/rotation: 0.01 # weak absolute prior for no-GPS poses (rad² variance)
+    # odom_prior_noise/translation: 0.01 # weak absolute prior for no-GPS poses (m² variance, sigma~10m)
+    # correction_gate/max_jump: 0.01 # meters — reject T_map_odom correction if position jumps more than this
+    # correction_gate/max_rotation_deg: 0.01 # degrees — reject if rotation jumps more than this
+    # loop_noise/multiplier: 1.0 # loop closure noise = fitness * this (lower = trust LC more)
 
     # ---- Corrected fusion pose (KF fusion: odom delta + PGO correction) ----
     fusion/odom_noise: 0.01 # m²/m — process noise growth per meter of odom movement
@@ -78,3 +98,13 @@
     map/auto_save_interval: 30.0 # seconds (0 = disabled)
     map/publish_interval: 5.0 # seconds between corrected map publishes
     map/global_map_vis_radius: 1000.0 # meters
+
+    # ---- Robust loop factors (default = original behaviour) ----
+    loop_noise/min_variance: 0.0       # floor for fitness * multiplier (0 = none)
+    loop_noise/robust_kernel: "none"   # "none" | "huber" | "cauchy"
+    loop_noise/robust_param: 1.0
+
+    # ---- Ground plane constraint (piecewise AGPC, src/c_lio/mapping/lio_sam_ground.cc) ----
+    # Off for C_LIO; enabled + tuned for BIEVR in cfg/bievr_slam.yaml. With tight odom noise
+    # also anchor the first pose (first_prior/*), see bievr_slam.yaml.
+    ground/enabled: false

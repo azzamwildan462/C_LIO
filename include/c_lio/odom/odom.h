@@ -18,6 +18,7 @@
 #include "c_lio/algorithms/voxel_hash_map.h"
 #include "c_lio/algorithms/error_state_ekf.h"
 #include "c_lio/algorithms/classic_mode_kf.h"
+#include "c_lio/algorithms/graph_fusion.h"
 #include "c_lio/engines/registration_engine.h"
 #include "c_lio/engines/prefilter_engine.h"
 // registration_helper.h removed — using registration_engine.h
@@ -28,7 +29,8 @@ namespace c_lio
   {
     GEO,
     KF,
-    EKF
+    EKF,
+    GRAPH
   };
   FusionMethod parseFusionMethod(const std::string &s);
 
@@ -213,8 +215,10 @@ private:
   void updateStateGeo();
   void updateStateKF();
   void updateStateEKF();
+  void updateStateGraph();
   void propagateStateKF(double dt);
   bool evaluatePoseGate();
+  bool tryAutoResync();
   void applyMotionModelConstraint();
   void applyMotionModelConstraintImu(Eigen::Vector3f &v, const Eigen::Quaternionf &q);
 
@@ -361,6 +365,10 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_2d_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub;
+  // Pose hasil registrasi per scan (lidarPose, base_link di frame odom), stamp = scan_stamp
+  // (waktu titik median = waktu pose ini). Dipublish sinkron di callback scan -> 1 pesan per scan,
+  // stamp tepat (topic lain memakai imu_stamp terakhir). Dipakai untuk merekam trajectory (DOR).
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr scan_pose_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub;
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr kf_pose_pub;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr kf_cloud_pub;
@@ -521,6 +529,14 @@ private:
     double dt; // defined as the difference between the current and the previous measurement
     Eigen::Vector3f ang_vel;
     Eigen::Vector3f lin_accel;
+    // Extrinsic/scale-matrix-corrected but NOT state.b-corrected (i.e. no
+    // bias subtracted) — used only by odom/fusion/method:"graph"'s own
+    // ImuFactor accumulator (graph_imu_preintegration_), which needs raw
+    // measurements so ISAM2's own B(i) bias-node estimation isn't fighting
+    // an externally-applied correction. GEO/KF/EKF keep using
+    // ang_vel/lin_accel above (already bias-corrected) unchanged.
+    Eigen::Vector3f ang_vel_raw;
+    Eigen::Vector3f lin_accel_raw;
   };
   ImuMeas imu_meas;
 
@@ -645,6 +661,14 @@ private:
 
   double keyframe_thresh_dist_;
   double keyframe_thresh_rot_;
+  double keyframe_warmup_sec_ = 3.0; // odom/keyframe/warmup_sec — see updateKeyframes()
+  // scan_stamp of the first call to updateKeyframes() (i.e. the first scan
+  // actually PROCESSED, after IMU calibration completes) — NOT
+  // first_scan_stamp, which is set from the very first raw PointCloud2
+  // message and can already be several seconds old (the IMU calibration
+  // window) by the time updateKeyframes() first runs, silently defeating
+  // the warm-up window entirely if used as the reference instead.
+  double keyframe_warmup_ref_stamp_ = 0.0;
 
   int submap_knn_;
   int submap_kcv_;
@@ -702,6 +726,14 @@ private:
   double gate_max_rotation_deg_ = 45.0;
   int gate_max_consecutive_rejects_ = 10;
   int consecutive_gate_rejects_ = 0;
+  // Ring buffer of raw GICP positions across consecutive gate rejects — see
+  // tryAutoResync(). Previously gate_max_consecutive_rejects_ was declared
+  // but never read anywhere: once state.p drifted past the gate threshold,
+  // every subsequent (even correct) GICP reading kept getting rejected
+  // against that stale reference, with no way back — this was the actual
+  // root cause traced during a real-bag jitter investigation (2026-09-02).
+  std::deque<Eigen::Vector3f> reject_history_p_;
+  static constexpr size_t kRejectHistorySize = 5;
   bool last_gate_passed_ = true;
   float last_good_forward_speed_ = 0.0f;                   // last known forward speed when GICP was good
   Eigen::Vector3f prev_state_p_ = Eigen::Vector3f::Zero(); // previous state position for motion model pose filter
@@ -728,6 +760,39 @@ private:
   gtsam::imuBias::ConstantBias gtsam_bias_;
   gtsam::NavState gtsam_nav_state_;
   bool gtsam_imu_initialized_ = false;
+
+  // Graph-based fusion (odom/fusion/method:"graph") — semi-tightly-coupled
+  // GTSAM sliding-window: GICP output (this->lidarPose, already computed by
+  // getNextPose()/propagateGICP() identically to every other fusion method)
+  // is injected as Between+Prior factors alongside a real gtsam::ImuFactor.
+  // See include/c_lio/algorithms/graph_fusion.h and updateStateGraph().
+  c_lio::GraphFusion graph_fusion_;
+  c_lio::GraphFusionParams graph_fusion_params_;
+  // Guards ONLY graph_fusion_'s solver object. Deliberately NOT the same
+  // mutex as graph_imu_mtx_ below and NEVER taken together with geo.mtx —
+  // see updateStateGraph() for the full threading rationale.
+  std::mutex graph_mtx_;
+  bool graph_fusion_initialized_ = false;
+
+  // Dedicated RAW-IMU preintegration accumulator for graph mode — separate
+  // from imu_preintegration_ above, which consumes state.b-CORRECTED
+  // accel/gyro and is reset every scan for GEO/KF/EKF's benefit (see
+  // resetGtsamNavState()). ISAM2 needs RAW, extrinsic-corrected-only
+  // measurements so its own B(i) bias-node estimation isn't fighting an
+  // externally-applied correction. Populated (integrateMeasurement) on the
+  // IMU thread in propagateState(); swapped out for a fresh accumulator on
+  // the LiDAR thread in updateStateGraph() — see graph_imu_mtx_.
+  boost::shared_ptr<gtsam::PreintegrationParams> graph_imu_params_;
+  boost::shared_ptr<gtsam::PreintegratedImuMeasurements> graph_imu_preintegration_;
+  gtsam::imuBias::ConstantBias graph_bias_estimate_;
+  // Guards ONLY graph_imu_preintegration_ (a fast pointer-swap + occasional
+  // integrateMeasurement() call, never an ISAM2 solve) — kept separate from
+  // graph_mtx_ so the 98Hz IMU thread's integrateMeasurement() never blocks
+  // on the LiDAR thread's (potentially much slower) ISAM2 update, and vice
+  // versa. This is what actually keeps updateStateGraph()'s expensive work
+  // off geo.mtx's critical path without simply moving the same contention
+  // onto a differently-named mutex.
+  std::mutex graph_imu_mtx_;
 
   // Motion model constraint
   c_lio::MotionModelType motion_model_type_ = c_lio::MotionModelType::NONE;
